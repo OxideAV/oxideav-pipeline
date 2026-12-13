@@ -1745,10 +1745,14 @@ impl TrackRuntime {
                     let strip = settings.strip_metadata;
                     settings.apply(&mut enc_params);
                     crate::encoding::configure_framing(&mut enc_params, mux.map(|m| m.container));
-                    let mut encoder = make_route_encoder(codecs, &enc_params, prefs)?;
+                    let encoder = make_route_encoder(codecs, &enc_params, prefs)?;
+                    let mut encoder = crate::video_clock::with_input_clock(
+                        encoder, &enc_params, self.input_time_base,
+                    );
                     encoder.set_execution_context(ctx);
                     let mut feed = EncoderFeed::new(running.clone(), &*encoder);
                     feed.strip_metadata = strip;
+                    feed.fixed_audio_header = mux.is_some_and(|m| m.container == "wav");
                     self.encoder_feed = Some(feed);
                     let out_params = encoder.output_params().clone();
                     running = out_params.clone();

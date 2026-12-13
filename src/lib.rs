@@ -26,6 +26,7 @@ pub mod sinks;
 pub mod staged;
 pub mod stream_fit;
 pub mod validate;
+mod video_clock;
 
 pub use budget::{budget_from_threads, stream_budget};
 pub use dag::{Dag, DagNode, NodeId};
@@ -253,7 +254,7 @@ impl Pipeline {
             .find(|s| s.index == stream_index)
             .ok_or_else(|| Error::invalid(format!("no stream with index {stream_index}")))?;
         let acceptance = sink.accepts(&stream.params);
-        let mode = self.resolve_mode(&stream.params, &acceptance)?;
+        let mode = self.resolve_mode(&stream.params, stream.time_base, &acceptance)?;
         let media_type = stream.params.media_type;
         self.routes.push(Route {
             source_stream: stream_index,
@@ -394,6 +395,7 @@ impl Pipeline {
     fn resolve_mode(
         &self,
         src_params: &CodecParameters,
+        time_base: TimeBase,
         acceptance: &SinkAcceptance,
     ) -> Result<RouteMode> {
         match acceptance {
@@ -418,6 +420,7 @@ impl Pipeline {
                     let mut decoded = DecodedStream::new(src_params.clone());
                     decoded.prime(&*decoder);
                     let encoder = selection::make_encoder_with(&self.codecs, target, &self.prefs)?;
+                    let encoder = video_clock::with_input_clock(encoder, target, time_base);
                     let feed = Box::new(EncoderFeed::new(decoded.params.clone(), &*encoder));
                     Ok(RouteMode::Transcode {
                         decoder,
@@ -855,9 +858,12 @@ fn transcode_routes(
                     enc_params.options = options;
                 }
                 encoding::configure_framing(&mut enc_params, adapt.mux.map(|m| m.container));
-                let mut encoder = selection::make_route_encoder(codecs, &enc_params, prefs)?;
+                let encoder = selection::make_route_encoder(codecs, &enc_params, prefs)?;
+                let mut encoder =
+                    video_clock::with_input_clock(encoder, &enc_params, in_stream.time_base);
                 encoder.set_execution_context(&stream_ctx);
-                let feed = EncoderFeed::new(shaped_input, &*encoder);
+                let mut feed = EncoderFeed::new(shaped_input, &*encoder);
+                feed.fixed_audio_header = adapt.mux.is_some_and(|m| m.container == "wav");
                 let out_params = encoder.output_params().clone();
                 let out_index = out_streams.len() as u32;
                 let out_time_base = match out_params.media_type {

@@ -226,6 +226,7 @@ impl DecodedStream {
 #[derive(Clone, Debug)]
 pub(crate) struct EncoderFeed {
     pub(crate) strip_metadata: bool,
+    pub(crate) fixed_audio_header: bool,
     input: CodecParameters,
     output: CodecParameters,
 }
@@ -238,6 +239,7 @@ impl EncoderFeed {
         Self {
             input,
             strip_metadata: false,
+            fixed_audio_header: false,
             output: encoder.output_params().clone(),
         }
     }
@@ -287,6 +289,20 @@ impl EncoderFeed {
         self.input = next;
         let mut out = self.output.clone();
         if out.merge_output_params(encoder.output_params()) {
+            // A PCM encoder can follow a rate or channel change, but
+            // WAV has one format header for the entire data chunk.
+            if self.fixed_audio_header
+                && self.output.media_type == MediaType::Audio
+                && Shape::of(&self.output).conflicts(&Shape::of(&out))
+            {
+                return Err(change_error(
+                    track,
+                    "the WAV header",
+                    &Shape::of(&self.output),
+                    &Shape::of(&out),
+                    &Error::unsupported("one format per data chunk"),
+                ));
+            }
             self.output = out.clone();
             Ok(Some(out))
         } else {
