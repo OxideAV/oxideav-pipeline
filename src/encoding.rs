@@ -1,7 +1,9 @@
 //! Settings at the boundary between a job or stream plan and the
 //! encoder factory. Never forward a demuxer's options to an encoder.
 
-use oxideav_core::{CodecOptions, CodecParameters, Error, OptionField, OptionKind, Result};
+use oxideav_core::{
+    CodecId, CodecOptions, CodecParameters, CodecRegistry, Error, OptionField, OptionKind, Result,
+};
 use serde_json::Value;
 
 #[derive(Default)]
@@ -16,7 +18,19 @@ pub(crate) struct EncoderSettings {
 }
 
 impl EncoderSettings {
-    pub fn parse(params: &Value) -> Result<Self> {
+    pub fn for_codec(params: &Value, id: &CodecId, codecs: &CodecRegistry) -> Result<Self> {
+        // Some encoders declare their own bitrate type (e.g. H.264's
+        // u32). HEVC's custom parser also accepts strings such as "2M".
+        let own_bitrate = params.get("bitrate").is_some()
+            && (matches!(id.as_str(), "h265" | "hevc")
+                || codecs.implementations(id).iter().any(|imp| {
+                    imp.encoder_options_schema
+                        .is_some_and(|schema| schema.iter().any(|field| field.name == "bitrate"))
+                }));
+        Self::parse(params, own_bitrate)
+    }
+
+    fn parse(params: &Value, own_bitrate: bool) -> Result<Self> {
         fn positive<T: TryFrom<u64>>(params: &Value, key: &str) -> Result<T> {
             params[key]
                 .as_u64()
@@ -35,7 +49,7 @@ impl EncoderSettings {
                 "height" => settings.height = Some(positive(params, key)?),
                 "channels" => settings.channels = Some(positive(params, key)?),
                 "sample_rate" => settings.sample_rate = Some(positive(params, key)?),
-                "bitrate" => settings.bitrate = Some(positive(params, key)?),
+                "bitrate" if !own_bitrate => settings.bitrate = Some(positive(params, key)?),
                 "strip_metadata" => {
                     settings.strip_metadata = params[key].as_bool().ok_or_else(|| {
                         Error::invalid("codec_params.strip_metadata must be a boolean")
@@ -74,14 +88,16 @@ pub(crate) fn configure_framing(params: &mut CodecParameters, container: Option<
 /// Some factories intentionally ignore non-schema keys because they also
 /// consume demuxed metadata. Options supplied by a caller must be checked
 /// before that filtering. The factory enforces codec-specific ranges.
-pub(crate) fn validate_options(params: &CodecParameters, schema: &[OptionField]) -> Result<()> {
-    for (key, raw) in params.options.iter() {
-        let field = schema.iter().find(|f| f.name == key).ok_or_else(|| {
-            Error::invalid(format!(
-                "{} encoder: unknown option '{key}'",
-                params.codec_id
-            ))
-        })?;
+pub(crate) fn validate_options(
+    codec: &CodecId,
+    options: &CodecOptions,
+    schema: &[OptionField],
+) -> Result<()> {
+    for (key, raw) in options.iter() {
+        let field = schema
+            .iter()
+            .find(|f| f.name == key)
+            .ok_or_else(|| Error::invalid(format!("{codec} encoder: unknown option '{key}'")))?;
         let valid = match field.kind {
             OptionKind::Bool => matches!(
                 raw,
@@ -95,8 +111,8 @@ pub(crate) fn validate_options(params: &CodecParameters, schema: &[OptionField])
         };
         if !valid {
             return Err(Error::invalid(format!(
-                "{} encoder: invalid {key}={raw:?} ({})",
-                params.codec_id, field.help
+                "{codec} encoder: invalid {key}={raw:?} ({})",
+                field.help
             )));
         }
     }
@@ -113,8 +129,11 @@ mod tests {
     fn job_options_replace_source_metadata_and_keep_generic_fields_separate() {
         let mut p = CodecParameters::video("mjpeg".into());
         p.options.insert("elst_entry_count", "1");
-        EncoderSettings::parse(&json!({"width":64, "height":48, "quality":85,
-            "progressive":true, "chroma":"420"}))
+        EncoderSettings::parse(
+            &json!({"width":64, "height":48, "quality":85,
+            "progressive":true, "chroma":"420"}),
+            false,
+        )
         .unwrap()
         .apply(&mut p);
         assert_eq!((p.width, p.height), (Some(64), Some(48)));
@@ -122,6 +141,17 @@ mod tests {
         assert_eq!(p.options.get("quality"), Some("85"));
         assert_eq!(p.options.get("progressive"), Some("true"));
         assert_eq!(p.options.get("chroma"), Some("420"));
+    }
+
+    #[test]
+    fn custom_hevc_bitrate_is_left_to_the_encoder() {
+        let settings = EncoderSettings::for_codec(
+            &json!({"bitrate":"2M"}),
+            &CodecId::new("hevc"),
+            &CodecRegistry::new(),
+        )
+        .unwrap();
+        assert_eq!(settings.options.get("bitrate"), Some("2M"));
     }
 
     #[test]
@@ -136,7 +166,7 @@ mod tests {
             json!({"level":{"n":5}}),
             json!(42),
         ] {
-            assert!(EncoderSettings::parse(&params).is_err(), "{params}");
+            assert!(EncoderSettings::parse(&params, false).is_err(), "{params}");
         }
         let schema = [OptionField {
             name: "quality",
@@ -151,7 +181,7 @@ mod tests {
         ] {
             let mut p = CodecParameters::video("mjpeg".into());
             p.options.insert(key, value);
-            assert!(validate_options(&p, &schema).is_err());
+            assert!(validate_options(&p.codec_id, &p.options, &schema).is_err());
         }
     }
 

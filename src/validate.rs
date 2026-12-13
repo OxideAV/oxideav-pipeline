@@ -1,7 +1,8 @@
 //! Validate a parsed `Job`: reference integrity + alias-cycle detection.
 
-use oxideav_core::{Error, MediaType, Result};
+use oxideav_core::{CodecId, CodecRegistry, Error, MediaType, Result};
 
+use crate::encoding::{EncoderSettings, validate_options};
 use crate::schema::{Job, OutputSpec, TrackInput, TrackSpec, is_reserved_sink, parse_pixel_format};
 
 impl Job {
@@ -25,6 +26,54 @@ impl Job {
         }
         for alias in self.aliases.keys() {
             self.check_no_cycle(alias)?;
+        }
+        Ok(())
+    }
+
+    /// Check the graph and the encoder settings that can be validated
+    /// without opening the inputs. Any registered encoder schema that
+    /// accepts the complete option bag suffices at this stage. Execution
+    /// rechecks the chosen implementation and enforces codec-specific
+    /// ranges. Encoders with a custom parser and no published schema
+    /// validate their options on construction.
+    pub fn validate_with_codecs(&self, codecs: &CodecRegistry) -> Result<()> {
+        self.validate()?;
+        for (name, spec) in self.outputs.iter().chain(self.aliases.iter()) {
+            for track in [&spec.audio, &spec.video, &spec.subtitle, &spec.all]
+                .into_iter()
+                .flatten()
+            {
+                if track.params.is_null()
+                    || track
+                        .params
+                        .as_object()
+                        .is_some_and(|params| params.is_empty())
+                {
+                    continue;
+                }
+                let Some(codec) = &track.codec else {
+                    return Err(Error::invalid(format!(
+                        "job: {name}: `codec_params` requires an output `codec`"
+                    )));
+                };
+                let id = CodecId::new(codec.as_str());
+                let settings = EncoderSettings::for_codec(&track.params, &id, codecs)?;
+                if settings.options.is_empty() {
+                    continue;
+                }
+                let mut schemas = codecs
+                    .implementations(&id)
+                    .iter()
+                    .filter(|imp| imp.make_encoder.is_some())
+                    .filter_map(|imp| imp.encoder_options_schema);
+                if let Some(first) = schemas.next()
+                    && let Err(err) = validate_options(&id, &settings.options, first)
+                    && !schemas
+                        .any(|schema| validate_options(&id, &settings.options, schema).is_ok())
+                {
+                    return Err(err);
+                }
+            }
         }
         Ok(())
     }
@@ -269,6 +318,24 @@ mod tests {
     fn rejects_reserved_sink_as_source() {
         let j = Job::from_json(r#"{"out.mkv": {"audio": [{"from": "@display"}]}}"#).unwrap();
         assert!(j.validate().is_err());
+    }
+
+    #[test]
+    fn preflight_rejects_unused_options_and_overflow_before_opening_inputs() {
+        let reg = CodecRegistry::new();
+        for spec in [
+            r#"{"from":"in","codec_params":{"quality":42}}"#,
+            r#"{"from":"in","codec":"x","codec_params":{"channels":65536}}"#,
+            r#"{"from":"in","codec":"x","codec_params":{"key":[1]}}"#,
+        ] {
+            let json = format!(r#"{{"out":{{"audio":[{spec}]}}}}"#);
+            assert!(
+                Job::from_json(&json)
+                    .unwrap()
+                    .validate_with_codecs(&reg)
+                    .is_err()
+            );
+        }
     }
 
     #[test]

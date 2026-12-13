@@ -168,8 +168,8 @@ impl TrackSpec {
 ///
 /// Deserialization is key-directed: the variant is picked by which
 /// discriminator key is present (`from` / `convert` / `render3d` /
-/// `filter`, checked in that priority order — mirroring the historical
-/// untagged declaration order). A `#[serde(untagged)]` derive would
+/// `filter`). Each node must have exactly one such key. A
+/// `#[serde(untagged)]` derive would
 /// re-try every candidate variant at every nesting level, and because
 /// each `Filter` / `Convert` carries a recursive `input`, that made
 /// parse cost grow EXPONENTIALLY with filter-chain depth — a 64-deep
@@ -908,8 +908,7 @@ mod tests {
 
     #[test]
     fn render3d_variant_dispatches_via_untagged_discriminator() {
-        // Parsing the bare TrackInput must route the `render3d` key to
-        // the Render3D variant ahead of Filter / Source / Convert.
+        // A bare TrackInput with the `render3d` discriminator is valid.
         let v = serde_json::json!({
             "render3d": "x.gltf",
             "backend": "scanline"

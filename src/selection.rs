@@ -463,7 +463,8 @@ fn select_encoder(
     for imp in ranked {
         if check
             && let Err(err) = crate::encoding::validate_options(
-                params,
+                &params.codec_id,
+                &params.options,
                 imp.encoder_options_schema.unwrap_or_default(),
             )
         {

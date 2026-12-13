@@ -49,6 +49,31 @@ cycle guard, so calling it on an unvalidated cyclic job returns
 inlining (legal diamond re-use of one alias from several tracks still
 resolves).
 
+## Encoder options
+
+Each input node has one discriminator, `from`, `convert`, `filter` or
+`render3d`. Nest the preceding node under `input` when converting pixels.
+For example, this job writes a JPEG with a specific quality.
+
+```json
+{"out.jpg":{"video":[{"convert":"rgb24","input":{"from":"photo.png"},"codec":"mjpeg","codec_params":{"quality":85}}]}}
+```
+
+Use `Job::validate_with_codecs(&ctx.codecs)` to check settings before
+opening any files. `codec_params` needs an encoder. Use positive integers
+for `width`, `height`, `channels` and `sample_rate`, a boolean for
+`strip_metadata`, and scalar values for encoder-specific options.
+`bitrate` is a positive integer in bits per second unless the encoder
+defines its own option with that name.
+The executor checks declared schemas and the encoder enforces its own
+ranges. A codec with a custom parser and no schema checks its options
+when constructed.
+
+Rust callers can use `StreamPlan::ReencodeWithOptions` with a
+`CodecOptions` bag. This uses the same format negotiation, thread
+budget and EOF draining as `StreamPlan::Reencode`. Pass the output
+container to `transcode_simple_in` to negotiate H.264 framing for MP4.
+
 ## `all:` fan-out over same-kind streams
 
 An `all:` track expands into one runtime per source stream once the

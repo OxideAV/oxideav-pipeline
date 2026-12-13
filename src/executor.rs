@@ -482,7 +482,9 @@ impl<'a> Executor<'a> {
     }
 
     fn run_inner(&mut self) -> std::result::Result<ExecutorStats, RunFailure> {
-        self.job.validate().map_err(RunFailure::job_level)?;
+        self.job
+            .validate_with_codecs(&self.ctx.codecs)
+            .map_err(RunFailure::job_level)?;
         let dag = self.job.to_dag().map_err(RunFailure::job_level)?;
         self.check_outputs(&dag)?;
         let threads = self.resolve_threads();
@@ -630,7 +632,7 @@ impl<'a> Executor<'a> {
     /// background until either the demuxer hits EOF, [`ExecutorHandle::stop`]
     /// is called, or any worker reports an error.
     pub fn spawn(mut self) -> Result<ExecutorHandle> {
-        self.job.validate()?;
+        self.job.validate_with_codecs(&self.ctx.codecs)?;
         let dag = self.job.to_dag()?;
         let threads = self.resolve_threads().max(2);
         let names: Vec<String> = dag.roots.keys().cloned().collect();
@@ -1742,7 +1744,9 @@ impl TrackRuntime {
                     running.pixel_format = Some(*target);
                 }
                 StageSpec::Encode { codec, params } => {
-                    let settings = crate::encoding::EncoderSettings::parse(params)?;
+                    let id = CodecId::new(codec.as_str());
+                    let settings =
+                        crate::encoding::EncoderSettings::for_codec(params, &id, codecs)?;
                     // Audio-shape negotiation: downmix / resample /
                     // sample-format conversion in front of an encoder
                     // whose declared input set excludes the running
@@ -1807,7 +1811,7 @@ impl TrackRuntime {
                         enc_params.bit_rate = None;
                         enc_params.extradata = Vec::new();
                     }
-                    enc_params.codec_id = CodecId::new(codec.as_str());
+                    enc_params.codec_id = id;
                     let strip = settings.strip_metadata;
                     settings.apply(&mut enc_params);
                     crate::encoding::configure_framing(&mut enc_params, mux.map(|m| m.container));
