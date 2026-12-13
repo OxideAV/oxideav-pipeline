@@ -1824,7 +1824,7 @@ impl TrackRuntime {
                     encoder.set_execution_context(ctx);
                     let mut feed = EncoderFeed::new(running.clone(), &*encoder);
                     feed.strip_metadata = strip;
-                    feed.fixed_audio_header = mux.is_some_and(|m| m.container == "wav");
+                    feed.fixed_audio_header = mux.is_some();
                     self.encoder_feed = Some(feed);
                     let out_params = encoder.output_params().clone();
                     running = out_params.clone();

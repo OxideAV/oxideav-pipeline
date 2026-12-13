@@ -864,7 +864,9 @@ fn transcode_routes(
                     video_clock::with_input_clock(encoder, &enc_params, in_stream.time_base);
                 encoder.set_execution_context(&stream_ctx);
                 let mut feed = EncoderFeed::new(shaped_input, &*encoder);
-                feed.fixed_audio_header = adapt.mux.is_some_and(|m| m.container == "wav");
+                // The muxer receives one stream table at open. This
+                // applies even when its container name is unspecified.
+                feed.fixed_audio_header = true;
                 let out_params = encoder.output_params().clone();
                 let out_index = out_streams.len() as u32;
                 let out_time_base = match out_params.media_type {

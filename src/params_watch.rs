@@ -289,18 +289,20 @@ impl EncoderFeed {
         self.input = next;
         let mut out = self.output.clone();
         if out.merge_output_params(encoder.output_params()) {
-            // A PCM encoder can follow a rate or channel change, but
-            // WAV has one format header for the entire data chunk.
+            // Headerless PCM can follow a sample rate or channel
+            // change, but a Muxer has no stream-parameters hook to
+            // update its stream table. A JobSink with such a hook can
+            // accept changes and is notified by the caller.
             if self.fixed_audio_header
                 && self.output.media_type == MediaType::Audio
                 && Shape::of(&self.output).conflicts(&Shape::of(&out))
             {
                 return Err(change_error(
                     track,
-                    "the WAV header",
+                    "the muxer's audio stream",
                     &Shape::of(&self.output),
                     &Shape::of(&out),
-                    &Error::unsupported("one format per data chunk"),
+                    &Error::unsupported("the muxer receives a single audio format at open"),
                 ));
             }
             self.output = out.clone();
