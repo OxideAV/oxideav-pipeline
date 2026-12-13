@@ -17,6 +17,7 @@ pub mod dag;
 mod encoding;
 pub mod executor;
 pub mod failure;
+mod output;
 mod params_watch;
 mod pix_negotiate;
 mod preroll;

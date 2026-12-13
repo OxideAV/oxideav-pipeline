@@ -521,3 +521,131 @@ fn file_sink_abandon_is_idempotent_and_blocks_later_writes() {
     );
     assert!(!path.exists());
 }
+
+#[test]
+fn staged_jobs_preserve_every_destination_on_failure() {
+    for threads in [1, 2] {
+        let good = common::stub::touch("staged_good");
+        let bad = common::stub::touch_die("staged_bad");
+        let a = out_path("staged_good");
+        let b = out_path("staged_bad");
+        let ctx = stub_ctx();
+        let job = Job::from_json(&format!(
+            r#"{{"{}":{{"audio":[{{"from":"{}"}}]}}, "{}":{{"audio":[{{"from":"{}"}}]}}}}"#,
+            json_path(&a),
+            json_path(&good),
+            json_path(&b),
+            json_path(&bad)
+        ))
+        .unwrap();
+        for existing in [false, true] {
+            if existing {
+                std::fs::write(&a, b"keep A").unwrap();
+                std::fs::write(&b, b"keep B").unwrap();
+            }
+            Executor::new(&job, &ctx)
+                .with_threads(threads)
+                .run_staged()
+                .unwrap_err();
+            if existing {
+                assert_eq!(std::fs::read(&a).unwrap(), b"keep A");
+                assert_eq!(std::fs::read(&b).unwrap(), b"keep B");
+            } else {
+                assert!(!a.exists() && !b.exists());
+            }
+        }
+    }
+}
+
+#[test]
+fn links_and_duplicate_destinations_are_rejected_before_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("input file.stubout");
+    let out = dir.path().join("link.stubout");
+    std::fs::write(&src, b"source").unwrap();
+    std::fs::hard_link(&src, &out).unwrap();
+    let ctx = stub_ctx();
+    let uri = format!("file:{}", json_path(&src).replace(' ', "%20"));
+    let job = Job::from_json(&format!(
+        r#"{{"{}":{{"audio":[{{"from":"{}"}}]}}}}"#,
+        json_path(&out),
+        uri
+    ))
+    .unwrap();
+    for threads in [1, 2] {
+        let err = Executor::new(&job, &ctx)
+            .with_threads(threads)
+            .run()
+            .unwrap_err();
+        assert!(err.to_string().contains("aliases input"), "{err}");
+    }
+    assert_eq!(std::fs::read(&src).unwrap(), b"source");
+    #[cfg(unix)]
+    {
+        let symlink = dir.path().join("sym.stubout");
+        std::os::unix::fs::symlink(&src, &symlink).unwrap();
+        assert!(
+            oxideav_pipeline::sinks::check_output_path(src.to_str().unwrap(), &symlink).is_err()
+        );
+    }
+    let other = common::stub::touch("check_duplicate");
+    let job = Job::from_json(&format!(
+        r#"{{"{}":{{"audio":[{{"from":"{}"}}]}}, "{}":{{"audio":[{{"from":"{}"}}]}}}}"#,
+        json_path(&src),
+        json_path(&other),
+        json_path(&out),
+        json_path(&other)
+    ))
+    .unwrap();
+    let err = Executor::new(&job, &ctx).run_staged().unwrap_err();
+    assert!(err.to_string().contains("duplicate output"), "{err}");
+    assert_eq!(std::fs::read(&out).unwrap(), b"source");
+}
+
+struct BadTrailer(Box<dyn oxideav_core::WriteSeek>);
+
+impl oxideav_core::Muxer for BadTrailer {
+    fn format_name(&self) -> &str {
+        "failend"
+    }
+    fn write_header(&mut self) -> Result<()> {
+        std::io::Write::write_all(&mut self.0, b"partial")?;
+        Ok(())
+    }
+    fn write_packet(&mut self, _: &Packet) -> Result<()> {
+        Ok(())
+    }
+    fn write_trailer(&mut self) -> Result<()> {
+        Err(oxideav_core::Error::other("failed trailer"))
+    }
+}
+
+#[test]
+fn failing_trailer_never_replaces_a_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = common::stub::touch("bad_trailer");
+    let out = dir.path().join("existing.failend");
+    std::fs::write(&out, b"original").unwrap();
+    let mut ctx = stub_ctx();
+    ctx.containers.register_extension("failend", "failend");
+    ctx.containers
+        .register_muxer("failend", |out, _| Ok(Box::new(BadTrailer(out))));
+    let job = Job::from_json(&format!(
+        r#"{{"{}":{{"audio":[{{"from":"{}"}}]}}}}"#,
+        json_path(&out),
+        json_path(&src)
+    ))
+    .unwrap();
+    for threads in [1, 2] {
+        for discard in [false, true] {
+            let err = Executor::new(&job, &ctx)
+                .with_threads(threads)
+                .with_discard_failed_outputs(discard)
+                .run()
+                .unwrap_err();
+            assert!(err.to_string().contains("failed trailer"), "{err}");
+            assert_eq!(std::fs::read(&out).unwrap(), b"original");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+}

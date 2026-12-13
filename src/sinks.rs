@@ -12,6 +12,7 @@ use oxideav_core::{Error, Frame, MediaType, Packet, Result, StreamInfo};
 use oxideav_core::{Muxer, WriteSeek};
 
 use crate::executor::JobSink;
+pub use crate::output::{StagedOutput, check_job_output, check_output_path};
 
 /// Discarding sink. Keeps a counter of packets/frames received for test
 /// assertions.
@@ -59,6 +60,9 @@ pub struct FileSink {
     pub path: PathBuf,
     muxer: Option<Box<dyn Muxer>>,
     header_written: bool,
+    // The muxer must drop first so temporary files can be removed on Windows.
+    stage: Option<StagedOutput>,
+    direct: bool,
 }
 
 impl FileSink {
@@ -67,6 +71,20 @@ impl FileSink {
             path,
             muxer: Some(muxer),
             header_written: false,
+            stage: None,
+            direct: true,
+        }
+    }
+
+    pub(crate) fn staged(
+        path: PathBuf,
+        muxer: Box<dyn Muxer>,
+        stage: Option<StagedOutput>,
+    ) -> Self {
+        Self {
+            stage,
+            direct: false,
+            ..Self::new(path, muxer)
         }
     }
 
@@ -102,13 +120,24 @@ impl JobSink for FileSink {
             self.muxer_mut()?.write_header()?;
             self.header_written = true;
         }
-        self.muxer_mut()?.write_trailer()
+        self.muxer_mut()?.write_trailer()?;
+        if !self.direct {
+            self.muxer = None;
+            if let Some(stage) = self.stage.take() {
+                stage.commit()?;
+            }
+        }
+        Ok(())
     }
     /// Failed-output disposal: drop the muxer (closing the underlying
     /// file handle) and unlink the partially-written file. Idempotent —
     /// a second call (or an already-missing file) reports `Ok`.
     fn abandon(&mut self) -> Result<()> {
         self.muxer = None;
+        if !self.direct {
+            self.stage = None;
+            return Ok(());
+        }
         match std::fs::remove_file(&self.path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),

@@ -36,7 +36,7 @@ use crate::pix_negotiate::{MuxProbe, encoder_input_format};
 use crate::preroll::prime_unlabelled_video;
 use crate::schema::{Job, is_reserved_sink};
 use crate::selection::{CodecPreferences, make_decoder_with, make_route_encoder};
-use crate::sinks::{FileSink, NullSink, open_file_write};
+use crate::sinks::{FileSink, NullSink, StagedOutput, check_job_output};
 use crate::staged;
 
 /// User-installable factory that builds a [`FrameSource`] for a
@@ -218,6 +218,7 @@ pub struct Executor<'a> {
     /// behaviour keeps whatever landed before the failure. Set via
     /// [`Self::with_discard_failed_outputs`].
     discard_failed_outputs: bool,
+    pending_files: Option<Vec<StagedOutput>>,
     /// Optional factory for [`DagNode::Render3D`] nodes. When `None`,
     /// any `Render3D` node in the DAG fails source-shape resolution
     /// with an `Unsupported` error pointing at where to install the
@@ -249,6 +250,7 @@ impl<'a> Executor<'a> {
             channel_caps: None,
             max_queue_bytes: 0,
             discard_failed_outputs: false,
+            pending_files: None,
             render_source_factory: None,
             prefs: CodecPreferences::default(),
         }
@@ -443,8 +445,46 @@ impl<'a> Executor<'a> {
     /// # Ok::<(), oxideav_core::Error>(())
     /// ```
     pub fn run_reporting(mut self) -> std::result::Result<ExecutorStats, RunFailure> {
+        self.run_inner()
+    }
+
+    /// Run with all built-in file outputs staged until every pipeline
+    /// has finished. A preparation, processing or trailer error leaves
+    /// every destination untouched. Each final rename is atomic on its
+    /// own. A later rename error cannot undo earlier successful renames.
+    /// Custom sinks retain their own publication policy.
+    pub fn run_staged(mut self) -> Result<ExecutorStats> {
+        self.pending_files = Some(Vec::new());
+        self.discard_failed_outputs = true;
+        let stats = self.run_inner().map_err(Error::from)?;
+        for file in self.pending_files.take().unwrap_or_default() {
+            file.commit()?;
+        }
+        Ok(stats)
+    }
+
+    fn check_outputs(&self, dag: &Dag) -> std::result::Result<(), RunFailure> {
+        let mut prior = Vec::new();
+        for name in dag.roots.keys() {
+            if name.starts_with('@') || self.sink_overrides.contains_key(name) {
+                continue;
+            }
+            let path = PathBuf::from(name);
+            let prepare = |error| {
+                RunFailure::for_output(name, StageFailure::new(FailureStage::Prepare, None, error))
+            };
+            self.file_format(name).map_err(prepare)?;
+            check_job_output(dag, &path).map_err(prepare)?;
+            let normalized = crate::output::check_destination(&path, &prior).map_err(prepare)?;
+            prior.push(normalized);
+        }
+        Ok(())
+    }
+
+    fn run_inner(&mut self) -> std::result::Result<ExecutorStats, RunFailure> {
         self.job.validate().map_err(RunFailure::job_level)?;
         let dag = self.job.to_dag().map_err(RunFailure::job_level)?;
+        self.check_outputs(&dag)?;
         let threads = self.resolve_threads();
         let names: Vec<String> = dag.roots.keys().cloned().collect();
         if threads >= 2 && names.len() >= 2 {
@@ -603,6 +643,7 @@ impl<'a> Executor<'a> {
                 ));
             }
         };
+        self.check_outputs(&dag).map_err(Error::from)?;
         let prep = self.prepare_pipelined_run(&dag, &name, threads)?;
         Ok(ExecutorHandle::start(prep))
     }
@@ -1314,7 +1355,33 @@ impl<'a> Executor<'a> {
         }
         // File sink — open a muxer matching the path extension.
         let path = PathBuf::from(name);
-        let fout = open_file_write(&path)?;
+        let format = self.file_format(name)?;
+        // Legacy callers can opt to retain a partial *new* file. Never
+        // open an existing destination with truncate, even in this mode.
+        if !self.discard_failed_outputs && !path.try_exists()? {
+            let file = std::fs::File::create_new(&path)?;
+            let muxer = self
+                .ctx
+                .containers
+                .open_muxer(&format, Box::new(file), out_streams)?;
+            return Ok(Box::new(FileSink::new(path, muxer)));
+        }
+        let (stage, file) = StagedOutput::create(&path)?;
+        let muxer = self
+            .ctx
+            .containers
+            .open_muxer(&format, Box::new(file), out_streams)?;
+        let stage = if let Some(pending) = &mut self.pending_files {
+            pending.push(stage);
+            None
+        } else {
+            Some(stage)
+        };
+        Ok(Box::new(FileSink::staged(path, muxer, stage)))
+    }
+
+    fn file_format(&self, name: &str) -> Result<String> {
+        let path = PathBuf::from(name);
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
@@ -1327,8 +1394,7 @@ impl<'a> Executor<'a> {
                 Error::FormatNotFound(format!("no muxer registered for extension .{ext}"))
             })?
             .to_owned();
-        let muxer = self.ctx.containers.open_muxer(&format, fout, out_streams)?;
-        Ok(Box::new(FileSink::new(path, muxer)))
+        Ok(format)
     }
 }
 
@@ -1747,7 +1813,9 @@ impl TrackRuntime {
                     crate::encoding::configure_framing(&mut enc_params, mux.map(|m| m.container));
                     let encoder = make_route_encoder(codecs, &enc_params, prefs)?;
                     let mut encoder = crate::video_clock::with_input_clock(
-                        encoder, &enc_params, self.input_time_base,
+                        encoder,
+                        &enc_params,
+                        self.input_time_base,
                     );
                     encoder.set_execution_context(ctx);
                     let mut feed = EncoderFeed::new(running.clone(), &*encoder);
