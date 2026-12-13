@@ -184,10 +184,8 @@ pub enum TrackInput {
     Source(SourceRef),
     /// `{"convert": "yuv420p", "input": <TrackInput>}`.
     ///
-    /// Explicit pixel-format conversion node. The `convert` key is
-    /// checked before `filter` in the key-directed dispatch so it wins
-    /// over a hypothetical `filter: "convert"` (not used today, but
-    /// keeps the routing honest).
+    /// The source or filter to convert belongs inside `input`. Each
+    /// node has exactly one discriminator.
     Convert(ConvertNode),
     /// 3D-asset source: open `source` (URI / path) as a Scene3D via the
     /// caller-supplied Mesh3D registry, then rasterise via the renderer
@@ -201,9 +199,6 @@ pub enum TrackInput {
     /// In JSON jobs this is `{ "render3d": "<uri>", "backend": "scanline",
     /// "opts": { ... } }`. `opts` is opaque to pipeline — it's
     /// round-tripped verbatim through the factory.
-    ///
-    /// The unique `render3d` discriminator key is checked before
-    /// `filter` in the key-directed dispatch.
     Render3D(Render3DNode),
     /// `{"filter": "name", "params": {...}, "input": <TrackInput>}`.
     Filter(FilterNode),
@@ -236,29 +231,25 @@ impl<'de> Deserialize<'de> for TrackInput {
                  `from` / `convert` / `render3d` / `filter`",
             ));
         };
-        // Priority order mirrors the historical untagged declaration
-        // order: Source, Convert, Render3D, Filter.
-        if obj.contains_key("from") {
-            serde_json::from_value::<SourceRef>(v)
-                .map(TrackInput::Source)
-                .map_err(D::Error::custom)
-        } else if obj.contains_key("convert") {
-            serde_json::from_value::<ConvertNode>(v)
-                .map(TrackInput::Convert)
-                .map_err(D::Error::custom)
-        } else if obj.contains_key("render3d") {
-            serde_json::from_value::<Render3DNode>(v)
-                .map(TrackInput::Render3D)
-                .map_err(D::Error::custom)
-        } else if obj.contains_key("filter") {
-            serde_json::from_value::<FilterNode>(v)
-                .map(TrackInput::Filter)
-                .map_err(D::Error::custom)
-        } else {
-            Err(D::Error::custom(
-                "track input needs one of `from` / `convert` / `render3d` / `filter`",
-            ))
+        let mut keys = ["from", "convert", "render3d", "filter"]
+            .into_iter()
+            .filter(|key| obj.contains_key(*key));
+        let key = keys.next().ok_or_else(|| {
+            D::Error::custom("track input needs one of `from` / `convert` / `render3d` / `filter`")
+        })?;
+        if let Some(other) = keys.next() {
+            return Err(D::Error::custom(format!(
+                "track input cannot combine `{key}` and `{other}` in one node. Nest the source under `input`."
+            )));
         }
+        match key {
+            "from" => serde_json::from_value(v).map(TrackInput::Source),
+            "convert" => serde_json::from_value(v).map(TrackInput::Convert),
+            "render3d" => serde_json::from_value(v).map(TrackInput::Render3D),
+            "filter" => serde_json::from_value(v).map(TrackInput::Filter),
+            _ => unreachable!(),
+        }
+        .map_err(D::Error::custom)
     }
 }
 
@@ -892,6 +883,27 @@ mod tests {
             msg.contains("`from`") && msg.contains("`filter`"),
             "error must name the discriminator keys, got: {msg}"
         );
+    }
+
+    #[test]
+    fn reject_ambiguous_track_inputs_at_every_depth() {
+        for input in [
+            r#"{"from":"x.mp4","convert":"rgba","codec":"png"}"#,
+            r#"{"filter":"f","input":{"from":"x.mp4","filter":"blur"}}"#,
+            r#"{"render3d":"x.obj","backend":"a","filter":"f","input":{"from":"x"}}"#,
+            r#"{"convert":"rgba","filter":"f","input":{"from":"x"}}"#,
+        ] {
+            let json = format!(r#"{{"out.png":{{"video":[{input}]}}}}"#);
+            let err = Job::from_json(&json).unwrap_err();
+            assert!(err.to_string().contains("cannot combine"), "{err}");
+        }
+        let json =
+            r#"{"out.png":{"video":[{"convert":"rgba","input":{"from":"x.mp4"},"codec":"png"}]}}"#;
+        let job = Job::from_json(json).unwrap();
+        assert!(matches!(
+            job.outputs["out.png"].video[0].input,
+            TrackInput::Convert(_)
+        ));
     }
 
     #[test]
