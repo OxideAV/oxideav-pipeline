@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/OxideAV/oxideav-pipeline/compare/v0.1.15...v0.2.0) - 2026-12-13
+
+### Other
+
+- allow Audio Filter 0.2 in pipeline tests
+- accept oxideav-source 0.2 alongside 0.1.6
+- Carry audio stream metadata through format negotiation
+- Map reordered AVC and MPEG-4 packet clocks back to stream timestamps
+- Reject midstream audio changes when the muxer has a fixed stream table
+- Validate job options against available encoder schemas before opening streams
+- Preflight file aliases and stage outputs through successful trailers
+- Keep echoed video PTS in stream ticks and rescale generated timing for muxers
+- Route stream and job options through negotiated encoders and select AVC framing for MP4
+- Reject conflicting track input discriminators at every nesting depth
+- move the API-hygiene entries under [Unreleased]
+- API hygiene: #[non_exhaustive] on growable enums and records, constructors for callers
+
 ### Added
 
 - Constructors / builders so callers can build records without
