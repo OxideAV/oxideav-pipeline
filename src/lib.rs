@@ -1029,6 +1029,9 @@ fn build_encoder_params(output_codec: &str, in_stream: &StreamInfo) -> Result<Co
             p.channels = in_stream.params.channels;
             p.sample_format = in_stream.params.sample_format;
             p.channel_layout = in_stream.params.channel_layout;
+            // Preserve per-stream metadata such as a WAVEFORMATEXTENSIBLE
+            // speaker mask more specific than the named channel layout.
+            p.blobs.clone_from(&in_stream.params.blobs);
             Ok(p)
         }
         MediaType::Video => {
