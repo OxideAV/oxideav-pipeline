@@ -30,7 +30,17 @@ pub(crate) fn with_input_clock(
             Mode::Counters
         }
         "hevc" | "h265" if params.options.get("pyramid").is_some() => Mode::DecodeCounter,
-        "h264" | "avc" | "hevc" | "h265" | "av1" | "mjpeg" | "ffv1" | "rawvideo" => Mode::Echo,
+        "mpeg4" | "mpeg4video"
+            if params
+                .options
+                .get("bf")
+                .and_then(|v| v.parse::<u32>().ok())
+                .is_some_and(|n| n > 0) =>
+        {
+            Mode::DecodeCounter
+        }
+        "h264" | "avc" | "hevc" | "h265" | "av1" | "mjpeg" | "ffv1" | "rawvideo" | "mpeg4"
+        | "mpeg4video" => Mode::Echo,
         _ => return encoder,
     };
     let cadence = params
@@ -45,6 +55,7 @@ pub(crate) fn with_input_clock(
             mode,
         },
         submitted: VecDeque::new(),
+        previous_display: None,
     })
 }
 
@@ -54,7 +65,7 @@ enum Mode {
     Echo,
     /// AVC B frames use display and decode counters.
     Counters,
-    /// HEVC pyramid mode preserves input PTS but generates DTS.
+    /// HEVC pyramid mode and MPEG-4 B-VOPs preserve PTS and generate DTS.
     DecodeCounter,
 }
 
@@ -65,6 +76,43 @@ struct Clock {
 }
 
 impl Clock {
+    /// The reordered AVC encoder labels a packet with the display
+    /// index plus one and the decode index. There is one frame of
+    /// decode lead, so decode slot n corresponds to presentation slot
+    /// n-1. Look up the original stream timestamps before discarding
+    /// the front of the queue. A nominal cadence alone loses VFR gaps.
+    fn avc_timing(
+        &self,
+        pkt: &mut Packet,
+        submitted: &mut VecDeque<Option<i64>>,
+        previous_display: &mut Option<i64>,
+    ) {
+        let (Some(display), Some(decode)) = (pkt.pts, pkt.dts) else {
+            submitted.pop_front();
+            self.normalize(pkt, None);
+            return;
+        };
+        let display = display.saturating_sub(1);
+        let input_pts = match display.saturating_sub(decode) {
+            -1 => *previous_display,
+            offset => usize::try_from(offset)
+                .ok()
+                .and_then(|i| submitted.get(i).copied().flatten()),
+        };
+        let next = submitted.pop_front().flatten();
+        pkt.pts = Some(display);
+        pkt.dts = Some(decode.saturating_sub(1));
+        self.normalize(pkt, None);
+        pkt.pts = input_pts.or(pkt.pts);
+        pkt.dts = if decode == 0 {
+            next.map(|t| t.saturating_sub(pkt.duration.unwrap_or(1)))
+        } else {
+            *previous_display
+        }
+        .or(pkt.dts);
+        *previous_display = next;
+    }
+
     fn normalize(&self, pkt: &mut Packet, input_pts: Option<i64>) {
         let native = pkt.time_base;
         let from_native = |t| native.rescale(t, self.stream);
@@ -91,6 +139,7 @@ struct VideoEncoder {
     /// Presence of an input PTS per buffered picture. The encoder can
     /// generate a counter when the source didn't provide one.
     submitted: VecDeque<Option<i64>>,
+    previous_display: Option<i64>,
 }
 
 impl Encoder for VideoEncoder {
@@ -117,7 +166,7 @@ impl Encoder for VideoEncoder {
     fn receive_packet(&mut self) -> Result<Packet> {
         let mut packet = self.inner.receive_packet()?;
         if !packet.flags.header {
-            // HEVC pyramid packets emerge in decode order. Match an
+            // Reordered packets emerge in decode order. Match an
             // echoed PTS to its submitted picture before consuming a
             // placeholder for a generated timestamp.
             let pts = match self.clock.mode {
@@ -130,7 +179,15 @@ impl Encoder for VideoEncoder {
                         .unwrap_or(0);
                     self.submitted.remove(pos).flatten()
                 }
-                Mode::Counters | Mode::Echo => self.submitted.pop_front().flatten(),
+                Mode::Counters => {
+                    self.clock.avc_timing(
+                        &mut packet,
+                        &mut self.submitted,
+                        &mut self.previous_display,
+                    );
+                    return Ok(packet);
+                }
+                Mode::Echo => self.submitted.pop_front().flatten(),
             };
             self.clock.normalize(&mut packet, pts);
         }
@@ -170,6 +227,29 @@ mod tests {
                 (Some(t), Some(t), Some(1024), stream)
             );
         }
+    }
+
+    #[test]
+    fn avc_reordering_preserves_start_offset_and_gaps() {
+        let native = TimeBase::new(1, 10);
+        let clock = Clock {
+            stream: TimeBase::MILLIS,
+            cadence: Some(native),
+            mode: Mode::Counters,
+        };
+        let mut queue = VecDeque::from([Some(50), Some(150), Some(350), Some(450)]);
+        let mut previous = None;
+        for (pts, dts, expected) in [
+            (1, 0, (50, -50)),
+            (4, 1, (450, 50)),
+            (2, 2, (150, 150)),
+            (3, 3, (350, 350)),
+        ] {
+            let mut p = packet(native, pts, dts);
+            clock.avc_timing(&mut p, &mut queue, &mut previous);
+            assert_eq!((p.pts.unwrap(), p.dts.unwrap()), expected);
+        }
+        assert!(queue.is_empty());
     }
 
     #[test]
