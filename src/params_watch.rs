@@ -225,6 +225,7 @@ impl DecodedStream {
 /// step with the [`Frame::StreamParams`] events reaching it.
 #[derive(Clone, Debug)]
 pub(crate) struct EncoderFeed {
+    pub(crate) strip_metadata: bool,
     input: CodecParameters,
     output: CodecParameters,
 }
@@ -236,6 +237,7 @@ impl EncoderFeed {
     pub(crate) fn new(input: CodecParameters, encoder: &dyn Encoder) -> Self {
         Self {
             input,
+            strip_metadata: false,
             output: encoder.output_params().clone(),
         }
     }
@@ -260,7 +262,14 @@ impl EncoderFeed {
         track: u32,
     ) -> Result<Option<CodecParameters>> {
         let Some(p) = frame.stream_params() else {
-            encoder.send_frame(frame)?;
+            if self.strip_metadata
+                && let Frame::Video(v) = frame
+                && !v.blobs().is_empty()
+            {
+                encoder.send_frame(&Frame::Video(v.clone().with_blobs(Vec::new())))?;
+            } else {
+                encoder.send_frame(frame)?;
+            }
             return Ok(None);
         };
         let mut next = self.input.clone();

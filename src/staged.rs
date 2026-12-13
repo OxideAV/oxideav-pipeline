@@ -1,6 +1,6 @@
 //! Pipelined (stage-per-thread) executor.
 //!
-//! Called by [`Executor::run`] when the thread budget is `≥ 2`. Spawns
+//! Called by [`Executor::run`](crate::executor::Executor::run) when the thread budget is `≥ 2`. Spawns
 //! one worker thread per pipeline stage per track, connected by bounded
 //! `mpsc::sync_channel`s, and drives the mux/sink loop on the caller's
 //! thread. Sinks therefore don't need to be `Send`.
@@ -24,10 +24,10 @@
 //! against packet- / frame-shape sources are answered with
 //! [`BarrierKind::SeekRejected`] (no seek surface on those traits).
 //!
-//! End-of-stream is signalled with [`Msg::Eof`] rather than by dropping
+//! End-of-stream is signalled with `Msg::Eof` rather than by dropping
 //! the sender, so downstream stages can reliably flush their internal
 //! buffers before exiting. Errors in any stage are funnelled through
-//! [`AbortState`]; the first error wins, other stages bail cleanly.
+//! `AbortState`; the first error wins, other stages bail cleanly.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,7 +49,7 @@ use crate::executor::{
 use crate::failure::{FailureStage, StageFailure, StageResult, attribute};
 use crate::params_watch::{DecodedStream, EncoderFeed, SinkFeed};
 
-/// Flow-barrier kind in [`Msg::Barrier`]. Broadcast by the demuxer
+/// Flow-barrier kind in `Msg::Barrier`. Broadcast by the demuxer
 /// stage when it receives a [`SeekCmd`] from the
 /// [`crate::ExecutorHandle`]. There are two outcomes per command:
 ///

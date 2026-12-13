@@ -1,6 +1,6 @@
 //! Resolved intermediate representation: a DAG per output.
 //!
-//! The resolver walks the parsed [`Job`](crate::Job), inlines alias
+//! The resolver walks the parsed [`Job`], inlines alias
 //! references, and emits a `Dag` with one `Mux` node per output. Execution
 //! works bottom-up from the source demuxer(s) to the mux; copy, decode,
 //! filter, and encode nodes sit in between.

@@ -14,6 +14,7 @@
 pub mod bench;
 pub mod budget;
 pub mod dag;
+mod encoding;
 pub mod executor;
 pub mod failure;
 mod params_watch;
@@ -532,6 +533,12 @@ pub enum StreamPlan {
     /// with parameters carried over from the input (sample rate, channels…)
     /// and the chosen codec id.
     Reencode { output_codec: String },
+    /// Re-encode with explicit encoder options. This follows the same
+    /// format negotiation, pre-roll and drain path as [`Self::Reencode`].
+    ReencodeWithOptions {
+        output_codec: String,
+        options: oxideav_core::CodecOptions,
+    },
     /// Drop this stream — it appears in the input but should not appear in
     /// the output container. Useful when an input has e.g. `[video, audio]`
     /// and the caller only wants the audio.
@@ -784,7 +791,11 @@ fn transcode_routes(
         .map(&plan_for)
         .collect::<Result<Vec<StreamPlan>>>()?;
     let has_video = in_streams.iter().zip(&plans).any(|(s, p)| {
-        s.params.media_type == MediaType::Video && matches!(p, StreamPlan::Reencode { .. })
+        s.params.media_type == MediaType::Video
+            && matches!(
+                p,
+                StreamPlan::Reencode { .. } | StreamPlan::ReencodeWithOptions { .. }
+            )
     });
 
     for (in_stream, plan) in in_streams.iter().zip(plans) {
@@ -799,7 +810,10 @@ fn transcode_routes(
                 route_by_in_idx.insert(in_stream.index, routes.len());
                 routes.push(TranscodeRoute::Copy { out_index });
             }
-            StreamPlan::Reencode { output_codec } => {
+            StreamPlan::Reencode { ref output_codec }
+            | StreamPlan::ReencodeWithOptions {
+                ref output_codec, ..
+            } => {
                 let mut decoder = selection::make_decoder_with(codecs, &in_stream.params, prefs)?;
                 decoder.set_execution_context(&stream_ctx);
                 // The decoder's report (cropped size, layout, sample
@@ -828,16 +842,20 @@ fn transcode_routes(
                     params: decoded.params.clone(),
                     ..in_stream.clone()
                 };
-                let (stages, shaped) = adapt.stages(&decoded_stream, &output_codec, prefs)?;
+                let (stages, shaped) = adapt.stages(&decoded_stream, output_codec, prefs)?;
                 let shaped_input = shaped.clone();
-                let enc_params = build_encoder_params(
-                    &output_codec,
+                let mut enc_params = build_encoder_params(
+                    output_codec,
                     &StreamInfo {
                         params: shaped,
                         ..in_stream.clone()
                     },
                 )?;
-                let mut encoder = selection::make_encoder_with(codecs, &enc_params, prefs)?;
+                if let StreamPlan::ReencodeWithOptions { options, .. } = plan {
+                    enc_params.options = options;
+                }
+                encoding::configure_framing(&mut enc_params, adapt.mux.map(|m| m.container));
+                let mut encoder = selection::make_route_encoder(codecs, &enc_params, prefs)?;
                 encoder.set_execution_context(&stream_ctx);
                 let feed = EncoderFeed::new(shaped_input, &*encoder);
                 let out_params = encoder.output_params().clone();
@@ -852,8 +870,12 @@ fn transcode_routes(
                 out_streams.push(StreamInfo {
                     index: out_index,
                     time_base: out_time_base,
-                    duration: in_stream.duration,
-                    start_time: Some(0),
+                    duration: in_stream
+                        .duration
+                        .map(|t| in_stream.time_base.rescale(t, out_time_base)),
+                    start_time: in_stream
+                        .start_time
+                        .map(|t| in_stream.time_base.rescale(t, out_time_base)),
                     params: out_params,
                 });
                 route_by_in_idx.insert(in_stream.index, routes.len());
@@ -922,7 +944,10 @@ fn transcode_routes(
                                     }
                                     for f in followed {
                                         for f in run_stages(stages, f, *out_index)? {
-                                            feed.send(&mut **encoder, &f, *out_index)?;
+                                            if feed.send(&mut **encoder, &f, *out_index)?.is_some()
+                                            {
+                                                stats.shape_changes += 1;
+                                            }
                                         }
                                     }
                                     drain_encoder(
@@ -937,7 +962,9 @@ fn transcode_routes(
                             }
                         }
                         for f in flush_stages(stages, *out_index)? {
-                            feed.send(&mut **encoder, &f, *out_index)?;
+                            if feed.send(&mut **encoder, &f, *out_index)?.is_some() {
+                                stats.shape_changes += 1;
+                            }
                         }
                         encoder.flush()?;
                         drain_encoder(&mut **encoder, *out_index, &mut *muxer, &mut stats)?;
@@ -1067,7 +1094,9 @@ fn process_packet(
                                 // stream mid-file: an encoder that
                                 // re-configured keeps writing into the
                                 // stream it opened.
-                                feed.send(&mut **encoder, &f, *out_index)?;
+                                if feed.send(&mut **encoder, &f, *out_index)?.is_some() {
+                                    stats.shape_changes += 1;
+                                }
                             }
                         }
                         drain_encoder(&mut **encoder, *out_index, muxer, stats)?;
@@ -1106,6 +1135,8 @@ fn drain_encoder(
 #[derive(Clone, Copy, Debug, Default)]
 #[non_exhaustive]
 pub struct TranscodeStats {
+    /// Mid-stream changes that produced a new encoder output shape.
+    pub shape_changes: u64,
     pub packets_in: u64,
     pub packets_out: u64,
     pub frames_decoded: u64,

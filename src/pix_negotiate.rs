@@ -248,6 +248,7 @@ fn muxer_takes(
     params.codec_id = CodecId::new(codec);
     params.pixel_format = Some(fmt);
     params.options = Default::default();
+    crate::encoding::configure_framing(&mut params, Some(probe.container));
     params.extradata = Vec::new();
     params.bit_rate = None;
     let software = CodecPreferences {

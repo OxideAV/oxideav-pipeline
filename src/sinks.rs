@@ -1,4 +1,4 @@
-//! Built-in [`JobSink`](crate::JobSink) implementations.
+//! Built-in [`JobSink`] implementations.
 //!
 //! - [`NullSink`] — accepts and discards everything; useful for dry runs
 //!   and tests.

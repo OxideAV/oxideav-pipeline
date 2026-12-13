@@ -7,7 +7,7 @@
 //! - **Pipelined mode** (`threads ≥ 2`, the default when
 //!   `available_parallelism()` reports ≥ 2 cores): one thread per stage
 //!   per track, bounded mpsc channels in between, mux on the caller
-//!   thread so sinks don't need to be `Send`. See [`crate::pipeline`].
+//!   thread so sinks don't need to be `Send`. See [`crate::Pipeline`].
 //!
 //! Multi-output jobs run their outputs **concurrently** on the
 //! pipelined path: outputs are chunked into document-order waves whose
@@ -35,7 +35,7 @@ use crate::params_watch::{DecodedStream, EncoderFeed, Followed, Shape, SinkFeed,
 use crate::pix_negotiate::{MuxProbe, encoder_input_format};
 use crate::preroll::prime_unlabelled_video;
 use crate::schema::{Job, is_reserved_sink};
-use crate::selection::{CodecPreferences, make_decoder_with, make_encoder_with};
+use crate::selection::{CodecPreferences, make_decoder_with, make_route_encoder};
 use crate::sinks::{FileSink, NullSink, open_file_write};
 use crate::staged;
 
@@ -49,13 +49,13 @@ use crate::staged;
 /// Arguments: `(source_uri, backend_name, opts_json)` taken verbatim
 /// from the [`DagNode::Render3D`] variant. The factory returns a
 /// `Box<dyn FrameSource>` that the executor wraps in a
-/// [`SourcePump::Frames`] and drives like any other frame-shape source.
+/// `SourcePump::Frames` and drives like any other frame-shape source.
 ///
 /// Installed on the [`Executor`] via
 /// [`Executor::with_render_source_factory`]. When unset, any
 /// `Render3D` node in the DAG fails with an `Unsupported` error
 /// pointing at the installation API — see the executor arm in
-/// [`Executor::resolve_source_shapes`].
+/// `Executor::resolve_source_shapes`.
 pub type RenderSourceFactory = Box<
     dyn Fn(&str, &str, &serde_json::Value) -> oxideav_core::Result<Box<dyn FrameSource>>
         + Send
@@ -397,7 +397,7 @@ impl<'a> Executor<'a> {
     /// With `threads == 1` (or a single output on any budget) outputs
     /// process strictly in their document order, one at a time. With
     /// `threads ≥ 2` and several outputs, outputs run **concurrently**
-    /// in document-order waves — see [`Self::run_outputs_parallel`]
+    /// in document-order waves — see `Self::run_outputs_parallel`
     /// for the wave/budget model and the error-precedence contract.
     ///
     /// On failure the ORIGINAL first error is returned unchanged
@@ -1676,6 +1676,7 @@ impl TrackRuntime {
                     running.pixel_format = Some(*target);
                 }
                 StageSpec::Encode { codec, params } => {
+                    let settings = crate::encoding::EncoderSettings::parse(params)?;
                     // Audio-shape negotiation: downmix / resample /
                     // sample-format conversion in front of an encoder
                     // whose declared input set excludes the running
@@ -1740,39 +1741,15 @@ impl TrackRuntime {
                         enc_params.bit_rate = None;
                         enc_params.extradata = Vec::new();
                     }
-                    // `running` starts from the demuxer's stream
-                    // parameters, whose `options` bag carries container
-                    // metadata (MP4 `elst_*` / `vmhd_*` / `btrt_*`, …).
-                    // None of it configures the encoder, and strict
-                    // option parsers (`oxideav_core::parse_options`)
-                    // reject the foreign keys outright — `convert in.mp4
-                    // out.png` failed with "unknown option
-                    // 'elst_entry_count'". Encoder options come from the
-                    // job only.
-                    enc_params.options = Default::default();
                     enc_params.codec_id = CodecId::new(codec.as_str());
-                    // Map a handful of common params directly onto
-                    // CodecParameters. Everything else is ignored by the
-                    // generic path — codec-specific crates can read extras
-                    // via their own param-parsing when we add that layer.
-                    if let Some(br) = params.get("bitrate").and_then(|b| b.as_u64()) {
-                        enc_params.bit_rate = Some(br);
-                    }
-                    if let Some(sr) = params.get("sample_rate").and_then(|b| b.as_u64()) {
-                        enc_params.sample_rate = Some(sr as u32);
-                    }
-                    if let Some(ch) = params.get("channels").and_then(|b| b.as_u64()) {
-                        enc_params.channels = Some(ch as u16);
-                    }
-                    if let Some(w) = params.get("width").and_then(|b| b.as_u64()) {
-                        enc_params.width = Some(w as u32);
-                    }
-                    if let Some(h) = params.get("height").and_then(|b| b.as_u64()) {
-                        enc_params.height = Some(h as u32);
-                    }
-                    let mut encoder = make_encoder_with(codecs, &enc_params, prefs)?;
+                    let strip = settings.strip_metadata;
+                    settings.apply(&mut enc_params);
+                    crate::encoding::configure_framing(&mut enc_params, mux.map(|m| m.container));
+                    let mut encoder = make_route_encoder(codecs, &enc_params, prefs)?;
                     encoder.set_execution_context(ctx);
-                    self.encoder_feed = Some(EncoderFeed::new(running.clone(), &*encoder));
+                    let mut feed = EncoderFeed::new(running.clone(), &*encoder);
+                    feed.strip_metadata = strip;
+                    self.encoder_feed = Some(feed);
                     let out_params = encoder.output_params().clone();
                     running = out_params.clone();
                     self.encoder_time_base = Some(match out_params.sample_rate {
@@ -2394,11 +2371,11 @@ impl AudioTarget {
         let explicit_rate = params
             .get("sample_rate")
             .and_then(|v| v.as_u64())
-            .map(|v| v as u32);
+            .and_then(|v| u32::try_from(v).ok());
         let explicit_ch = params
             .get("channels")
             .and_then(|v| v.as_u64())
-            .map(|v| v as u16);
+            .and_then(|v| u16::try_from(v).ok());
         let sample_rate = explicit_rate
             .or_else(|| running.sample_rate.map(|r| caps.pick_sample_rate(r)))
             .filter(|&r| r > 0);

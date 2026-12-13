@@ -27,9 +27,8 @@ use oxideav_core::{
     DecoderFactory, Encoder, Error, ExecutionContext, Frame, Packet, PixelFormat, Result,
 };
 
-/// User preferences for codec selection — pass to `make_decoder_with`
-/// / `make_encoder_with` (free functions or via the
-/// [`CodecRegistryExt`] trait) to bias the choice.
+/// User preferences for codec selection. Pass these to
+/// [`make_decoder_with`] or [`make_encoder_with`] to bias the choice.
 #[derive(Clone, Debug, Default)]
 pub struct CodecPreferences {
     /// Implementation names to prefer (boost their priority by `boost`).
@@ -431,12 +430,48 @@ pub fn make_encoder_with(
     params: &CodecParameters,
     prefs: &CodecPreferences,
 ) -> Result<Box<dyn Encoder>> {
+    select_encoder(reg, params, prefs, false)
+}
+
+/// Route options come directly from a stream plan or job. Unlike the
+/// general factory API, these contain no demuxer-specific metadata.
+pub(crate) fn make_route_encoder(
+    reg: &CodecRegistry,
+    params: &CodecParameters,
+    prefs: &CodecPreferences,
+) -> Result<Box<dyn Encoder>> {
+    select_encoder(reg, params, prefs, true)
+}
+
+fn select_encoder(
+    reg: &CodecRegistry,
+    params: &CodecParameters,
+    prefs: &CodecPreferences,
+    validate: bool,
+) -> Result<Box<dyn Encoder>> {
     if reg.implementations(&params.codec_id).is_empty() {
         return Err(Error::CodecNotFound(params.codec_id.to_string()));
     }
     let ranked = ranked_implementations(reg, params, prefs, Side::Encode, true);
     let mut last_err: Option<Error> = None;
+    // Some encoders still parse a custom option bag without publishing
+    // a schema. Where a schema exists, a fallback without one must not
+    // silently discard the caller's options.
+    let check = validate
+        && !params.options.is_empty()
+        && reg.encoder_options_schema(&params.codec_id).is_some();
     for imp in ranked {
+        if check
+            && let Err(err) = crate::encoding::validate_options(
+                params,
+                imp.encoder_options_schema.unwrap_or_default(),
+            )
+        {
+            if last_err.is_none() {
+                last_err = Some(err);
+            }
+            continue;
+        }
         match (imp.make_encoder.unwrap())(params) {
             Ok(e) => return Ok(e),
             Err(e) => last_err = Some(e),
