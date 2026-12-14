@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Support staging, atomic replacement and hard-link detection on fullrust.
+
 ## [0.2.0](https://github.com/OxideAV/oxideav-pipeline/compare/v0.1.15...v0.2.0) - 2026-12-13
 
 ### Other

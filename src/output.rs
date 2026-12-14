@@ -8,6 +8,18 @@ use oxideav_source::{FileScope, parse_concat_uri, parse_slice_uri};
 
 use crate::{Dag, DagNode};
 
+#[cfg(not(target_os = "fullrust"))]
+use same_file::is_same_file;
+
+// Fullrust implements the Unix metadata API without setting cfg(unix).
+#[cfg(target_os = "fullrust")]
+fn is_same_file(a: &Path, b: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let a = fs::metadata(a)?;
+    let b = fs::metadata(b)?;
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
 /// Reject outputs that would replace a local input, including file URIs,
 /// links and files nested in the bundled slice and concat sources.
 pub fn check_output_path(source: &str, output: &Path) -> Result<()> {
@@ -22,7 +34,7 @@ pub fn check_output_path(source: &str, output: &Path) -> Result<()> {
         } else if scheme.eq_ignore_ascii_case("slice") {
             pending.push(parse_slice_uri(&uri)?.inner);
         } else if let Ok(path) = FileScope::permissive().resolve(&uri)
-            && same_file::is_same_file(&path, output)?
+            && is_same_file(&path, output)?
         {
             return Err(Error::invalid(format!(
                 "output {} aliases input {uri}",
@@ -62,9 +74,7 @@ pub(crate) fn check_destination(path: &Path, prior: &[PathBuf]) -> Result<PathBu
         )));
     }
     for other in prior {
-        if normalized == *other
-            || (exists && other.try_exists()? && same_file::is_same_file(path, other)?)
-        {
+        if normalized == *other || (exists && other.try_exists()? && is_same_file(path, other)?) {
             return Err(Error::invalid(format!(
                 "duplicate output file {}",
                 path.display()
@@ -99,7 +109,13 @@ impl StagedOutput {
             // Match the usual File::create mode, subject to the umask.
             builder.permissions(fs::Permissions::from_mode(0o666));
         }
-        let file = builder.tempfile_in(parent_dir(target)).map_err(|e| {
+        // tempfile's native create and persist backends are unavailable
+        // on fullrust. Keep its random naming, retries and drop guard.
+        #[cfg(target_os = "fullrust")]
+        let stage = builder.make_in(parent_dir(target), |path| File::create_new(path));
+        #[cfg(not(target_os = "fullrust"))]
+        let stage = builder.tempfile_in(parent_dir(target));
+        let file = stage.map_err(|e| {
             Error::Io(std::io::Error::new(
                 e.kind(),
                 format!("{}: {e}", target.display()),
@@ -134,10 +150,17 @@ impl StagedOutput {
 
     /// Publish a completed file with one same-directory rename.
     pub fn commit(self) -> Result<()> {
-        self.part.persist(&self.target).map_err(|e| {
+        #[cfg(target_os = "fullrust")]
+        let result = {
+            let mut part = self.part;
+            fs::rename(&part, &self.target).map(|()| part.disable_cleanup(true))
+        };
+        #[cfg(not(target_os = "fullrust"))]
+        let result = self.part.persist(&self.target).map_err(|e| e.error);
+        result.map_err(|e| {
             Error::Io(std::io::Error::new(
-                e.error.kind(),
-                format!("{}: rename into place: {}", self.target.display(), e.error),
+                e.kind(),
+                format!("{}: rename into place: {e}", self.target.display()),
             ))
         })
     }

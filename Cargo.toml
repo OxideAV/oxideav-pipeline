@@ -15,7 +15,7 @@ categories = ["multimedia"]
 
 [dependencies]
 same-file = "1"
-tempfile = "3.15"
+tempfile = "3.20"
 # Codec / container / source / filter trait + registry types live in
 # oxideav-core directly now; the former oxideav-codec / oxideav-container
 # shim crates are being archived. oxideav-source still hosts the
@@ -45,3 +45,6 @@ criterion = "0.5"
 [[bench]]
 name = "graph"
 harness = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }
