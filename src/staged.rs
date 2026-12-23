@@ -26,7 +26,9 @@
 //!
 //! End-of-stream is signalled with `Msg::Eof` rather than by dropping
 //! the sender, so downstream stages can reliably flush their internal
-//! buffers before exiting. Errors in any stage are funnelled through
+//! buffers before exiting. An [`interactive`](JobSink::interactive) sink
+//! gets `Msg::End` instead: the stages flush but stay, and a seek starts
+//! them again. Errors in any stage are funnelled through
 //! `AbortState`; the first error wins, other stages bail cleanly.
 
 use std::collections::HashMap;
@@ -476,11 +478,15 @@ impl QueueBudget {
 /// * `Data` — payload (packet/frame).
 /// * `Barrier` — flow-control marker. Today only `SeekFlush` is in use;
 ///   workers reset codec/filter state and forward unchanged.
+/// * `End` — the source has nothing more to read but stays open for a
+///   seek: flush what is still held back, forward, and wait. Only sent
+///   under an [`interactive`](JobSink::interactive) sink.
 /// * `Eof` — in-band end-of-stream so downstream stages can flush state
 ///   before exiting.
 enum Msg<T> {
     Data(T),
     Barrier(BarrierKind),
+    End,
     Eof,
 }
 
@@ -670,6 +676,7 @@ pub(crate) fn run_pipelined_inner(
     let mut handles: Vec<JoinHandle<()>> = Vec::new();
     let progress_tx = control.progress_tx;
     let mut seek_rx = control.seek_rx;
+    let interactive = seek_rx.is_some() && sink.interactive();
     let (pkt_cap, frame_cap) = control.caps.unwrap_or_default().resolved();
     // Shared byte ceiling on the demuxer→worker packet queues. `0`
     // (default) is a no-op: `admit` / `release` short-circuit and the
@@ -967,6 +974,10 @@ pub(crate) fn run_pipelined_inner(
         }
         routed.push((uri, pump, pkt_routes, frame_routes));
     }
+    // Only a demuxer can stay open at its end, and the owner must.
+    if interactive {
+        routed.sort_by_key(|(_, pump, ..)| !matches!(pump, SourcePump::Demuxer(_)));
+    }
     let mut seek_inputs: Vec<Option<Receiver<SeekCmd>>> = Vec::with_capacity(routed.len());
     let mut owner_fanout: Vec<mpsc::Sender<SeekCmd>> = Vec::new();
     for i in 0..routed.len() {
@@ -1012,6 +1023,7 @@ pub(crate) fn run_pipelined_inner(
                             src_seek_rx,
                             seek_fanout,
                             budget_d,
+                            interactive,
                         )
                     },
                 ));
@@ -1086,6 +1098,10 @@ pub(crate) fn run_pipelined_inner(
     // no way to tell the two apart. So a track waits here until every
     // live track has caught up, then all barriers go out together.
     let mut parked: Vec<Option<BarrierKind>> = vec![None; total];
+    // Tracks that have delivered everything but may come back with a
+    // seek (interactive sinks), and whether the sink knows.
+    let mut ended: Vec<bool> = vec![false; total];
+    let mut end_told = false;
     while eof_count < total {
         if abort.is_aborted() {
             break;
@@ -1166,6 +1182,14 @@ pub(crate) fn run_pipelined_inner(
                 Ok(Msg::Barrier(kind)) => {
                     made_progress = true;
                     parked[i] = Some(kind);
+                    if matches!(kind, BarrierKind::SeekFlush { .. }) {
+                        ended[i] = false;
+                        end_told = false;
+                    }
+                }
+                Ok(Msg::End) => {
+                    made_progress = true;
+                    ended[i] = true;
                 }
                 Ok(Msg::Eof) => {
                     made_progress = true;
@@ -1200,6 +1224,12 @@ pub(crate) fn run_pipelined_inner(
                     abort.record_failure(StageFailure::new(FailureStage::Sink, Some(i as u32), e));
                     break;
                 }
+            }
+        }
+        if interactive && !end_told && (0..total).all(|i| ended[i] || eof_state[i]) {
+            end_told = true;
+            if let Err(e) = sink.end_reached() {
+                abort.record_failure(StageFailure::new(FailureStage::Sink, None, e));
             }
         }
         if !made_progress && eof_count < total {
@@ -1336,6 +1366,9 @@ where
 /// stage propagated `seek_to`'s error and the entire executor died
 /// the first time a user pressed `→` on a stream backed by a
 /// demuxer whose `seek_to` was the default `Error::unsupported`.
+///
+/// With `stay_open` the end of the source is `Msg::End`: the thread
+/// then waits for the next seek, until the run is stopped.
 #[allow(clippy::too_many_arguments)]
 fn run_demuxer_stage(
     mut dmx: Box<dyn Demuxer>,
@@ -1346,7 +1379,9 @@ fn run_demuxer_stage(
     seek_rx: Option<Receiver<SeekCmd>>,
     seek_fanout: Vec<mpsc::Sender<SeekCmd>>,
     budget: Arc<QueueBudget>,
+    stay_open: bool,
 ) -> Result<()> {
+    let mut at_end = false;
     loop {
         if abort.is_aborted() {
             break;
@@ -1383,7 +1418,7 @@ fn run_demuxer_stage(
         // and the resulting barrier's `generation` are guaranteed to
         // match in lockstep regardless of how many seeks are queued.
         if let Some(rx) = &seek_rx {
-            while let Ok(cmd) = rx.try_recv() {
+            while let Some(cmd) = next_seek(rx, at_end) {
                 // Seek-owner duty: forward the command to every sibling
                 // routed source BEFORE handling it locally, so a
                 // multi-URI job re-anchors all of its sources on one
@@ -1401,11 +1436,14 @@ fn run_demuxer_stage(
                 let (dst_stream, dst_pts, dst_tb) =
                     resolve_seek_target(&routes, dmx.streams(), &cmd);
                 let kind = match dmx.seek_to(dst_stream, dst_pts) {
-                    Ok(landed_pts) => BarrierKind::SeekFlush {
-                        generation: cmd.generation,
-                        landed_pts,
-                        time_base: dst_tb,
-                    },
+                    Ok(landed_pts) => {
+                        at_end = false;
+                        BarrierKind::SeekFlush {
+                            generation: cmd.generation,
+                            landed_pts,
+                            time_base: dst_tb,
+                        }
+                    }
                     Err(_e) => BarrierKind::SeekRejected {
                         generation: cmd.generation,
                     },
@@ -1417,6 +1455,9 @@ fn run_demuxer_stage(
                     }
                 }
             }
+        }
+        if at_end {
+            continue;
         }
         match dmx.next_packet() {
             Ok(pkt) => {
@@ -1443,6 +1484,15 @@ fn run_demuxer_stage(
                     }
                 }
             }
+            Err(Error::Eof) if stay_open => {
+                at_end = true;
+                for (_, tx) in &routes {
+                    if tx.send(Msg::End).is_err() {
+                        abort.abort.store(true, Ordering::SeqCst);
+                        return Ok(());
+                    }
+                }
+            }
             Err(Error::Eof) => break,
             Err(e) => return Err(e),
         }
@@ -1451,6 +1501,24 @@ fn run_demuxer_stage(
         let _ = tx.send(Msg::Eof);
     }
     Ok(())
+}
+
+/// How long a source that is at its end sleeps between two looks at the
+/// abort flag.
+const END_POLL: Duration = Duration::from_millis(20);
+
+/// The next pending seek. A source with packets left to read only looks,
+/// one that is `at_end` has nothing better to do than wait for it.
+fn next_seek(rx: &Receiver<SeekCmd>, at_end: bool) -> Option<SeekCmd> {
+    if !at_end {
+        return rx.try_recv().ok();
+    }
+    let cmd = rx.recv_timeout(END_POLL);
+    if matches!(cmd, Err(mpsc::RecvTimeoutError::Disconnected)) {
+        // Nobody left to ask for one; the abort is about to follow.
+        thread::sleep(END_POLL);
+    }
+    cmd.ok()
 }
 
 /// Packet-source thread: like [`run_demuxer_stage`] but drives a
@@ -1691,6 +1759,11 @@ fn run_copy_stage(
                     break;
                 }
             }
+            Ok(Msg::End) => {
+                if out_tx.send(Msg::End).is_err() {
+                    break;
+                }
+            }
             Ok(Msg::Eof) | Err(_) => break,
         }
     }
@@ -1818,7 +1891,7 @@ fn run_decode_stage(
                     break;
                 }
             }
-            Ok(Msg::Eof) => {
+            Ok(end @ (Msg::End | Msg::Eof)) => {
                 if let Err(e) = decoder.flush() {
                     eprintln!("pipeline: decoder flush error: {}", e);
                 }
@@ -1842,7 +1915,11 @@ fn run_decode_stage(
                         }
                     }
                 }
-                break;
+                // After `End` only a seek brings more packets, and its
+                // barrier resets the flushed decoder first.
+                if matches!(end, Msg::Eof) || tx.send(Msg::End).is_err() {
+                    break;
+                }
             }
             Err(_) => break,
         }
@@ -1924,13 +2001,15 @@ fn run_frame_stage_worker(
                     break;
                 }
             }
-            Ok(Msg::Eof) => {
+            Ok(end @ (Msg::End | Msg::Eof)) => {
                 let emissions = flush_frame_stage_emit(&mut stage)?;
                 dispatch_extras(&emissions, &extras_tx, extras_base, &abort);
                 for o in emissions.primary {
                     let _ = tx.send(Msg::Data(o));
                 }
-                break;
+                if matches!(end, Msg::Eof) || tx.send(Msg::End).is_err() {
+                    break;
+                }
             }
             Err(_) => break,
         }
@@ -2034,10 +2113,12 @@ fn run_encode_stage(
                     break;
                 }
             }
-            Ok(Msg::Eof) => {
+            Ok(end @ (Msg::End | Msg::Eof)) => {
                 encoder.flush()?;
                 drain_and_send(encoder.as_mut(), &out_tx, track_index, kind, &counters)?;
-                break;
+                if matches!(end, Msg::Eof) || out_tx.send(Msg::End).is_err() {
+                    break;
+                }
             }
             Err(_) => break,
         }
@@ -2085,6 +2166,11 @@ fn run_frame_fanout(
             }
             Ok(Msg::Barrier(b)) => {
                 if out_tx.send(Msg::Barrier(b)).is_err() {
+                    break;
+                }
+            }
+            Ok(Msg::End) => {
+                if out_tx.send(Msg::End).is_err() {
                     break;
                 }
             }

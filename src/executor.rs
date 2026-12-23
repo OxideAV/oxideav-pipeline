@@ -182,6 +182,30 @@ pub trait JobSink {
         Ok(())
     }
 
+    /// Does this sink present the output to someone who may seek in it
+    /// — a player — rather than write it somewhere? Asked once, after
+    /// [`start`](Self::start), by runs that have a handle
+    /// ([`Executor::spawn`]).
+    ///
+    /// If so, reaching the end of the sources does not end the run:
+    /// playback is still seconds away from what was read last, and the
+    /// user may want to go back. The sink is told through
+    /// [`end_reached`](Self::end_reached), the sources stay open and
+    /// keep answering [`ExecutorHandle::seek`], and the run ends when
+    /// the handle is stopped, aborted or dropped.
+    ///
+    /// Default: `false` — the run ends by itself with its sources.
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    /// [`interactive`](Self::interactive) sinks only: every track has
+    /// delivered its last frame. Nothing follows unless a seek is
+    /// issued; the next call then comes when that has played out too.
+    fn end_reached(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// Failed-output disposal hook. Called INSTEAD of [`Self::finish`]
     /// when the executor was configured with
     /// [`Executor::with_discard_failed_outputs`]`(true)` and either
@@ -2839,8 +2863,11 @@ impl ExecutorHandle {
     ///   seek against them is answered with `SeekRejected` too.
     ///
     /// Callers must therefore handle BOTH barrier kinds when matching
-    /// on `generation`. The send itself only fails if the executor
-    /// thread already exited.
+    /// on `generation`. The send itself only fails if the source pump
+    /// has already exited — with an ordinary sink that is as soon as it
+    /// has read the source to its end, with an
+    /// [`interactive`](JobSink::interactive) one not before the run is
+    /// stopped.
     ///
     /// This convenience wrapper discards the generation that the
     /// handle assigns; prefer [`Self::seek_with_generation`] if you
@@ -2909,6 +2936,8 @@ impl ExecutorHandle {
 
     /// True once the background thread has returned (EOF, abort, or
     /// error). Safe to poll concurrently with [`Self::try_progress`].
+    /// With an [`interactive`](JobSink::interactive) sink the end of the
+    /// sources is not the end of the run.
     pub fn has_finished(&self) -> bool {
         self.finished.load(std::sync::atomic::Ordering::SeqCst)
     }

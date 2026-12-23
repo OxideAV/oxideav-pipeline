@@ -416,6 +416,21 @@ callers that don't need correlation. See
 source translates them to its own numbering and time base. See
 `tests/seek_stream_index.rs`.
 
+## Interactive sinks
+
+The source pump runs ahead of the sink by everything the channels and a
+player's own queues hold, so it reaches the end of the file while there
+are seconds left to play. For a file output that is the end of the run.
+A player wants to be able to go back.
+
+A sink that returns `true` from `JobSink::interactive()` keeps the run of
+its `ExecutorHandle` open: at the end of the sources the stages flush,
+`JobSink::end_reached()` is called, and the demuxers go on answering
+seeks, each followed by another `end_reached()`, until the handle is
+stopped, aborted or dropped. The method defaults to `false`; nothing
+changes for other sinks, nor for `Executor::run`. See
+`tests/seek_after_end.rs`.
+
 ## Multi-source seek fan-out
 
 A job whose tracks come from several source URIs (separate audio +

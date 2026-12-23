@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `JobSink::interactive` and `JobSink::end_reached`: a sink someone can
+  seek in keeps the sources open at their end, so that a seek still works
+  when everything has been read.
+
 ### Fixed
 
 - `ExecutorHandle::seek` moves the stream whose index and time base the
