@@ -2820,8 +2820,11 @@ impl ExecutorHandle {
         }
     }
 
-    /// Issue a seek to `(stream_idx, pts)` in `time_base` units. The
-    /// source-pump thread receives the command, calls `demuxer.seek_to`
+    /// Issue a seek to `(stream_idx, pts)` in `time_base` units: the
+    /// index and time base of the [`StreamInfo`] the sink was given in
+    /// [`JobSink::start`].
+    ///
+    /// The source-pump thread receives the command, calls `demuxer.seek_to`
     /// (bytes-shape sources), then broadcasts exactly one barrier on
     /// every route:
     ///

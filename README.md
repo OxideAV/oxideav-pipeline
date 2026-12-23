@@ -412,6 +412,10 @@ that could silently desync with the demuxer's. The shorter
 callers that don't need correlation. See
 `tests/seek_with_generation.rs`.
 
+`stream_idx` and `tb` are those of the stream in `JobSink::start`; each
+source translates them to its own numbering and time base. See
+`tests/seek_stream_index.rs`.
+
 ## Multi-source seek fan-out
 
 A job whose tracks come from several source URIs (separate audio +

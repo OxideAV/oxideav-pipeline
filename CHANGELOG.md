@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `ExecutorHandle::seek` moves the stream whose index and time base the
+  sink was given. They used to reach the demuxer unchanged, whose streams
+  are often in another order.
+
 ## [0.2.1](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.0...v0.2.1) - 2026-12-14
 
 ### Fixed

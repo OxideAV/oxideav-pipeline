@@ -702,6 +702,11 @@ pub(crate) fn run_pipelined_inner(
     type Route = (u32, SyncSender<Msg<Packet>>);
     let mut routes_by_uri: HashMap<String, Vec<Route>> = HashMap::new();
     let mut frame_routes_by_uri: HashMap<String, Vec<SyncSender<Msg<Frame>>>> = HashMap::new();
+    // Where each output stream comes from, for the seeks addressed to it.
+    let origins: Vec<(String, u32)> = pipelines
+        .iter()
+        .map(|pl| (pl.source_uri.clone(), pl.source_stream))
+        .collect();
 
     // Build + spawn each track's stage chain. We consume the Vec so the
     // decoder/encoder/filters can be moved into worker threads.
@@ -987,6 +992,10 @@ pub(crate) fn run_pipelined_inner(
         };
         match pump {
             SourcePump::Demuxer(dmx) => {
+                let own_streams = origins
+                    .iter()
+                    .map(|(from, stream)| (*from == uri).then_some(*stream))
+                    .collect();
                 let name = format!("demux-{uri}");
                 handles.push(spawn_stage(
                     abort_d,
@@ -997,6 +1006,7 @@ pub(crate) fn run_pipelined_inner(
                         run_demuxer_stage(
                             dmx,
                             pkt_routes,
+                            own_streams,
                             abort,
                             counters_d,
                             src_seek_rx,
@@ -1326,9 +1336,11 @@ where
 /// stage propagated `seek_to`'s error and the entire executor died
 /// the first time a user pressed `→` on a stream backed by a
 /// demuxer whose `seek_to` was the default `Error::unsupported`.
+#[allow(clippy::too_many_arguments)]
 fn run_demuxer_stage(
     mut dmx: Box<dyn Demuxer>,
     routes: Vec<(u32, SyncSender<Msg<Packet>>)>,
+    own_streams: Vec<Option<u32>>,
     abort: Arc<AbortState>,
     counters: Arc<PipelineCounters>,
     seek_rx: Option<Receiver<SeekCmd>>,
@@ -1385,6 +1397,7 @@ fn run_demuxer_stage(
                 // routed stream with the pts rescaled into that
                 // stream's time base — so all sources land on the same
                 // presentation instant.
+                let cmd = in_source_terms(cmd, &own_streams, dmx.streams());
                 let (dst_stream, dst_pts, dst_tb) =
                     resolve_seek_target(&routes, dmx.streams(), &cmd);
                 let kind = match dmx.seek_to(dst_stream, dst_pts) {
@@ -1449,6 +1462,29 @@ fn run_demuxer_stage(
 /// command's generation: the pipeline keeps producing packets from
 /// where it was and the engine learns to disable its seek UI, exactly
 /// as with a demuxer whose `seek_to` is unimplemented.
+/// Restate a [`SeekCmd`] as one source sees it.
+///
+/// The command names an output stream, by the index and in the time base
+/// the sink was given. The demuxer numbers its streams differently — a
+/// job lists its audio tracks first, most files their video — and a
+/// filter may have changed the time base. `own_streams` holds, for each
+/// output stream, the stream of this source it is made from. A command
+/// for another source gets an index no source has, which
+/// [`resolve_seek_target`] takes as such.
+fn in_source_terms(
+    mut cmd: SeekCmd,
+    own_streams: &[Option<u32>],
+    streams: &[StreamInfo],
+) -> SeekCmd {
+    let own = own_streams.get(cmd.stream_idx as usize).copied().flatten();
+    cmd.stream_idx = own.unwrap_or(u32::MAX);
+    if let Some(info) = own.and_then(|i| streams.iter().find(|s| s.index == i)) {
+        cmd.pts = cmd.time_base.rescale(cmd.pts, info.time_base);
+        cmd.time_base = info.time_base;
+    }
+    cmd
+}
+
 /// Resolve which stream of THIS source a [`SeekCmd`] should move, and
 /// to what pts.
 ///
