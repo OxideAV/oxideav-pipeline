@@ -137,6 +137,15 @@ pub trait JobSink {
     /// `Vector`). The in-band [`Frame::StreamParams`] event never
     /// arrives here — it goes to [`stream_params`](Self::stream_params).
     fn write_frame(&mut self, kind: MediaType, frm: &Frame) -> Result<()>;
+    /// By-value form of [`write_frame`](Self::write_frame), called for
+    /// every frame the executor is done with, so a sink that keeps it — a player handing it to another thread — can move
+    /// the planes out instead of copying them (12 MB for a 4K 8-bit
+    /// picture).
+    ///
+    /// Default: lends the frame to `write_frame` and drops it.
+    fn write_frame_owned(&mut self, kind: MediaType, frm: Frame) -> Result<()> {
+        self.write_frame(kind, &frm)
+    }
     /// Drain any remaining internal state and finalise the output.
     fn finish(&mut self) -> Result<()>;
 

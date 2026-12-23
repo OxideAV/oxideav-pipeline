@@ -1123,7 +1123,7 @@ pub(crate) fn run_pipelined_inner(
                             continue;
                         }
                         OutputPayload::Frame(f) => {
-                            if let Err(e) = sink.write_frame(item.kind, &f) {
+                            if let Err(e) = sink.write_frame_owned(item.kind, f) {
                                 abort.record_failure(StageFailure::new(
                                     FailureStage::Sink,
                                     Some(item.track_index),

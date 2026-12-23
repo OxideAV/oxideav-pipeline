@@ -5,7 +5,7 @@
 //! handed to the sink after the FIRST barrier of a generation predates
 //! the seek, whichever track it comes from — otherwise a player that
 //! re-anchors on that barrier takes the slow track's leftovers for new
-//! frames.
+//! frames. Frames also arrive through the by-value sink call.
 
 mod common;
 
@@ -29,7 +29,10 @@ impl JobSink for Sink {
     fn write_packet(&mut self, _kind: MediaType, _pkt: &Packet) -> Result<()> {
         unreachable!("decoded tracks only")
     }
-    fn write_frame(&mut self, _kind: MediaType, frm: &Frame) -> Result<()> {
+    fn write_frame(&mut self, _kind: MediaType, _frm: &Frame) -> Result<()> {
+        unreachable!("the pipelined runner hands frames over by value")
+    }
+    fn write_frame_owned(&mut self, _kind: MediaType, frm: Frame) -> Result<()> {
         let _ = self.0.send(Ev::Frame(frm.pts().expect("stub pts")));
         Ok(())
     }
