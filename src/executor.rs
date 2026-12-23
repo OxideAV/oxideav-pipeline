@@ -162,6 +162,11 @@ pub trait JobSink {
     /// here so post-barrier frames are presented at the new wall-clock
     /// position.
     ///
+    /// One call per track, back to back: the pipelined runner holds a
+    /// track that has reached a barrier until every other live track
+    /// has reached it too, so nothing written after the first call of
+    /// a generation predates the seek.
+    ///
     /// Default: no-op — file/null sinks don't buffer anything past the
     /// muxer's own packet queue.
     fn barrier(&mut self, _kind: crate::BarrierKind) -> Result<()> {
@@ -2086,7 +2091,7 @@ impl TrackRuntime {
             }
             Ok(())
         } else {
-            sink.write_frame(self.kind, &frame).map_err(&sinkf)?;
+            sink.write_frame_owned(self.kind, frame).map_err(&sinkf)?;
             stats.frames_written += 1;
             Ok(())
         }

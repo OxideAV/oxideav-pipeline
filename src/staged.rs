@@ -1070,13 +1070,19 @@ pub(crate) fn run_pipelined_inner(
     let mut eof_state: Vec<bool> = vec![false; track_output_rx.len()];
     let mut eof_count = 0usize;
     let total = track_output_rx.len();
+    // Barrier each track is parked at. Tracks reach a seek barrier at
+    // their own pace; reading on past it on the quick ones would mix
+    // their new position with the slow ones' old one, and the sink has
+    // no way to tell the two apart. So a track waits here until every
+    // live track has caught up, then all barriers go out together.
+    let mut parked: Vec<Option<BarrierKind>> = vec![None; total];
     while eof_count < total {
         if abort.is_aborted() {
             break;
         }
         let mut made_progress = false;
         for i in 0..total {
-            if eof_state[i] {
+            if eof_state[i] || parked[i].is_some() {
                 continue;
             }
             let rx = &track_output_rx[i];
@@ -1149,14 +1155,7 @@ pub(crate) fn run_pipelined_inner(
                 }
                 Ok(Msg::Barrier(kind)) => {
                     made_progress = true;
-                    if let Err(e) = sink.barrier(kind) {
-                        abort.record_failure(StageFailure::new(
-                            FailureStage::Sink,
-                            Some(i as u32),
-                            e,
-                        ));
-                        break;
-                    }
+                    parked[i] = Some(kind);
                 }
                 Ok(Msg::Eof) => {
                     made_progress = true;
@@ -1177,6 +1176,19 @@ pub(crate) fn run_pipelined_inner(
                         eof_state[i] = true;
                         eof_count += 1;
                     }
+                }
+            }
+        }
+        // Everyone still running is at the barrier (a track that ended
+        // before the seek has none to wait for): let it through.
+        if (0..total).all(|i| eof_state[i] || parked[i].is_some()) {
+            for (i, slot) in parked.iter_mut().enumerate() {
+                let Some(kind) = slot.take() else {
+                    continue;
+                };
+                if let Err(e) = sink.barrier(kind) {
+                    abort.record_failure(StageFailure::new(FailureStage::Sink, Some(i as u32), e));
+                    break;
                 }
             }
         }
