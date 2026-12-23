@@ -723,6 +723,10 @@ pub(crate) fn run_pipelined_inner(
         .map(|pl| (pl.source_uri.clone(), pl.source_stream))
         .collect();
 
+    // Barriers each track's output channel gets per seek: its own, and
+    // one from every filter that sends extra ports straight there.
+    let mut barrier_copies: Vec<usize> = vec![1; pipelines.len()];
+
     // Build + spawn each track's stage chain. We consume the Vec so the
     // decoder/encoder/filters can be moved into worker threads.
     for (track_idx, mut pl) in pipelines.drain(..).enumerate() {
@@ -872,6 +876,7 @@ pub(crate) fn run_pipelined_inner(
                     Some(n) if n > 0 => {
                         let base = running_extras_base;
                         running_extras_base += n;
+                        barrier_copies[track_idx] += 1;
                         (Some(out_tx.clone()), base)
                     }
                     _ => (None, 0),
@@ -1107,7 +1112,10 @@ pub(crate) fn run_pipelined_inner(
     // their new position with the slow ones' old one, and the sink has
     // no way to tell the two apart. So a track waits here until every
     // live track has caught up, then all barriers go out together.
+    // (With several copies on the way it is the last one that counts:
+    // the track's old frames may still come before it.)
     let mut parked: Vec<Option<BarrierKind>> = vec![None; total];
+    let mut copies_seen: Vec<usize> = vec![0; total];
     // Tracks that have delivered everything but may come back with a
     // seek (interactive sinks), and whether the sink knows.
     let mut ended: Vec<bool> = vec![false; total];
@@ -1191,6 +1199,11 @@ pub(crate) fn run_pipelined_inner(
                 }
                 Ok(Msg::Barrier(kind)) => {
                     made_progress = true;
+                    copies_seen[i] += 1;
+                    if copies_seen[i] < barrier_copies[i] {
+                        continue;
+                    }
+                    copies_seen[i] = 0;
                     parked[i] = Some(kind);
                     if matches!(kind, BarrierKind::SeekFlush { .. }) {
                         ended[i] = false;

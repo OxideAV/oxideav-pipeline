@@ -32,8 +32,12 @@ impl JobSink for Sink {
     fn write_frame(&mut self, _kind: MediaType, _frm: &Frame) -> Result<()> {
         unreachable!("the pipelined runner hands frames over by value")
     }
-    fn write_frame_owned(&mut self, _kind: MediaType, frm: Frame) -> Result<()> {
-        let _ = self.0.send(Ev::Frame(frm.pts().expect("stub pts")));
+    fn write_frame_owned(&mut self, kind: MediaType, frm: Frame) -> Result<()> {
+        // (Pictures only come from the spectrogram, on a clock of their
+        // own.)
+        if kind == MediaType::Audio {
+            let _ = self.0.send(Ev::Frame(frm.pts().expect("stub pts")));
+        }
         Ok(())
     }
     fn barrier(&mut self, kind: BarrierKind) -> Result<()> {
@@ -49,20 +53,38 @@ impl JobSink for Sink {
 
 #[test]
 fn nothing_after_a_barrier_predates_the_seek() {
-    let mut ctx = oxideav_core::RuntimeContext::new();
-    common::stub::register(&mut ctx.codecs, &mut ctx.containers);
-    oxideav_source::register(&mut ctx);
     let track = |name: &str| {
         let uri = common::stub::touch(name).display().to_string();
         serde_json::json!({ "from": uri })
     };
-    let job = Job::from_json(
-        &serde_json::json!({
-            "@display": { "audio": [track("seek_align_a"), track("seek_align_b")] }
-        })
-        .to_string(),
-    )
-    .expect("parse job");
+    check(serde_json::json!([
+        track("seek_align_a"),
+        track("seek_align_b")
+    ]));
+}
+
+#[test]
+fn a_filter_with_an_extra_port_keeps_to_the_barrier() {
+    // Its barrier reaches the track's channel twice, once per port,
+    // while the other track only ever has the one.
+    let uri = |name: &str| common::stub::touch(name).display().to_string();
+    check(serde_json::json!([
+        {
+            "filter": "spectrogram",
+            "params": { "width": 16, "height": 16, "fft_size": 64, "hop_size": 64, "fps": 30 },
+            "input": { "from": uri("seek_align_c") }
+        },
+        { "from": uri("seek_align_d") }
+    ]));
+}
+
+fn check(tracks: serde_json::Value) {
+    let mut ctx = oxideav_core::RuntimeContext::new();
+    common::stub::register(&mut ctx.codecs, &mut ctx.containers);
+    oxideav_source::register(&mut ctx);
+    oxideav_audio_filter::register(&mut ctx);
+    let job = Job::from_json(&serde_json::json!({ "@display": { "audio": tracks } }).to_string())
+        .expect("parse job");
     // A narrow, slowly read channel: every queue upstream is full when
     // a seek is issued, so both tracks have a backlog to get through.
     let (tx, rx) = mpsc::sync_channel::<Ev>(1);
