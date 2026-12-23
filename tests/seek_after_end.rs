@@ -178,3 +178,20 @@ fn an_ordinary_sink_ends_with_its_source() {
     assert!(handle.seek(0, 0, tb()).is_err());
     assert_eq!(handle.stop().expect("stop").packets_read, 600);
 }
+
+#[test]
+fn a_read_error_ends_the_source_not_the_run() {
+    // Three packets, then nothing but errors. The other source is fine.
+    let files = [
+        common::stub::touch_die("end_die"),
+        common::stub::touch("end_die"),
+    ];
+    let (handle, rx) = spawn(&files, true);
+    assert_eq!(
+        frames(&until(&rx, |e| *e == Ev::End)).len(),
+        common::stub::DIE_AFTER_PACKETS as usize + 600
+    );
+    let err = handle.stop_reporting().expect_err("the error is not lost");
+    assert_eq!(err.stage, oxideav_pipeline::FailureStage::Source);
+    assert!(err.error.to_string().contains(common::stub::DIE_ERR));
+}

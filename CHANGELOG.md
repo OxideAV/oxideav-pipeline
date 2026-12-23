@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `JobSink::interactive` and `JobSink::end_reached`: a sink someone can
   seek in keeps the sources open at their end, so that a seek still works
-  when everything has been read.
+  when everything has been read. A read error ends the source instead of
+  the run: the frames before it are delivered, `ExecutorHandle::stop`
+  returns it.
 
 ### Fixed
 

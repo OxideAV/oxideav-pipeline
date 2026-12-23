@@ -427,9 +427,10 @@ A sink that returns `true` from `JobSink::interactive()` keeps the run of
 its `ExecutorHandle` open: at the end of the sources the stages flush,
 `JobSink::end_reached()` is called, and the demuxers go on answering
 seeks, each followed by another `end_reached()`, until the handle is
-stopped, aborted or dropped. The method defaults to `false`; nothing
-changes for other sinks, nor for `Executor::run`. See
-`tests/seek_after_end.rs`.
+stopped, aborted or dropped. A read error is such an end too: what was
+read before it is delivered, and `ExecutorHandle::stop` returns the
+error. The method defaults to `false`; nothing changes for other sinks,
+nor for `Executor::run`. See `tests/seek_after_end.rs`.
 
 ## Multi-source seek fan-out
 

@@ -559,6 +559,14 @@ impl AbortState {
         self.abort.store(true, Ordering::SeqCst);
     }
 
+    /// Note why a source ends here, without stopping the run: what was
+    /// read before is still delivered, and the run reports this when it
+    /// is over. (Interactive sinks only.)
+    fn record_source_failure(&self, e: Error) {
+        let mut slot = self.first_err.lock().unwrap();
+        slot.get_or_insert_with(|| StageFailure::new(FailureStage::Source, None, e));
+    }
+
     fn take_failure(&self) -> Option<StageFailure> {
         self.first_err.lock().unwrap().take()
     }
@@ -1044,6 +1052,7 @@ pub(crate) fn run_pipelined_inner(
                             src_seek_rx,
                             seek_fanout,
                             budget_d,
+                            interactive,
                         )
                     },
                 ));
@@ -1063,6 +1072,7 @@ pub(crate) fn run_pipelined_inner(
                             counters_d,
                             src_seek_rx,
                             seek_fanout,
+                            interactive,
                         )
                     },
                 ));
@@ -1368,7 +1378,8 @@ where
 /// demuxer whose `seek_to` was the default `Error::unsupported`.
 ///
 /// With `stay_open` the end of the source is `Msg::End`: the thread
-/// then waits for the next seek, until the run is stopped.
+/// then waits for the next seek, until the run is stopped. A read error
+/// ends the source in the same way, instead of the whole run.
 #[allow(clippy::too_many_arguments)]
 fn run_demuxer_stage(
     mut dmx: Box<dyn Demuxer>,
@@ -1484,7 +1495,10 @@ fn run_demuxer_stage(
                     }
                 }
             }
-            Err(Error::Eof) if stay_open => {
+            Err(e) if stay_open => {
+                if !matches!(e, Error::Eof) {
+                    abort.record_source_failure(e);
+                }
                 at_end = true;
                 for (_, tx) in &routes {
                     if tx.send(Msg::End).is_err() {
@@ -1590,6 +1604,7 @@ fn resolve_seek_target<T>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_packet_source_stage(
     mut src: Box<dyn PacketSource>,
     routes: Vec<(u32, SyncSender<Msg<Packet>>)>,
@@ -1598,6 +1613,7 @@ fn run_packet_source_stage(
     seek_rx: Option<Receiver<SeekCmd>>,
     seek_fanout: Vec<mpsc::Sender<SeekCmd>>,
     budget: Arc<QueueBudget>,
+    interactive: bool,
 ) -> Result<()> {
     loop {
         if abort.is_aborted() {
@@ -1644,6 +1660,10 @@ fn run_packet_source_stage(
                 }
             }
             Err(Error::Eof) => break,
+            Err(e) if interactive => {
+                abort.record_source_failure(e);
+                break;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1672,6 +1692,7 @@ fn run_frame_source_stage(
     counters: Arc<PipelineCounters>,
     seek_rx: Option<Receiver<SeekCmd>>,
     seek_fanout: Vec<mpsc::Sender<SeekCmd>>,
+    interactive: bool,
 ) -> Result<()> {
     loop {
         if abort.is_aborted() {
@@ -1711,6 +1732,10 @@ fn run_frame_source_stage(
                 }
             }
             Err(Error::Eof) => break,
+            Err(e) if interactive => {
+                abort.record_source_failure(e);
+                break;
+            }
             Err(e) => return Err(e),
         }
     }

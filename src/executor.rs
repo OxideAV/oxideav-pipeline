@@ -194,6 +194,11 @@ pub trait JobSink {
     /// keep answering [`ExecutorHandle::seek`], and the run ends when
     /// the handle is stopped, aborted or dropped.
     ///
+    /// A source that fails half-way ends there and then, rather than
+    /// taking what was already read down with it: the frames up to that
+    /// point are delivered like before any other end. The error is what
+    /// [`ExecutorHandle::stop`] returns.
+    ///
     /// Default: `false` — the run ends by itself with its sources.
     fn interactive(&self) -> bool {
         false
