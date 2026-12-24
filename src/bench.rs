@@ -1170,7 +1170,7 @@ pub fn system_info() -> SystemInfo {
             hw_accel_engine,
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "fullrust"))]
     {
         let cpu_brand = std::fs::read_to_string("/proc/cpuinfo")
             .ok()
@@ -1188,7 +1188,7 @@ pub fn system_info() -> SystemInfo {
             hw_accel_engine: None,
         }
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "fullrust")))]
     SystemInfo {
         os: std::env::consts::OS,
         cpu_brand: "unknown".into(),
