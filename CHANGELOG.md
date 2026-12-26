@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.2...v0.2.3) - 2026-12-26
+
+### Fixed
+
+- fixup for #19: changelog entries for write_frame_owned and the barrier hold
+- fixup for #19: count barrier copies per generation; answer seeks while over the byte ceiling
+
+### Other
+
+- Merge remote-tracking branch 'origin/master' into player-seek
+- Hold a track at a seek barrier until all copies of it have arrived
+- Deliver what was read before a source error to interactive sinks
+- Keep the sources open at their end for sinks that can be sought in
+- Address seeks to the stream the sink knows, not to the demuxer's numbering
+- Hand frames to sinks by value through JobSink::write_frame_owned
+- Hold each track at a seek barrier until every live track has reached it
+
 ### Added
 
 - `JobSink::interactive` and `JobSink::end_reached`: a sink someone can
