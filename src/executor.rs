@@ -137,6 +137,15 @@ pub trait JobSink {
     /// `Vector`). The in-band [`Frame::StreamParams`] event never
     /// arrives here — it goes to [`stream_params`](Self::stream_params).
     fn write_frame(&mut self, kind: MediaType, frm: &Frame) -> Result<()>;
+    /// By-value form of [`write_frame`](Self::write_frame), called for
+    /// every frame the executor is done with, so a sink that keeps it — a player handing it to another thread — can move
+    /// the planes out instead of copying them (12 MB for a 4K 8-bit
+    /// picture).
+    ///
+    /// Default: lends the frame to `write_frame` and drops it.
+    fn write_frame_owned(&mut self, kind: MediaType, frm: Frame) -> Result<()> {
+        self.write_frame(kind, &frm)
+    }
     /// Drain any remaining internal state and finalise the output.
     fn finish(&mut self) -> Result<()>;
 
@@ -162,9 +171,43 @@ pub trait JobSink {
     /// here so post-barrier frames are presented at the new wall-clock
     /// position.
     ///
+    /// One call per track, back to back: the pipelined runner holds a
+    /// track that has reached a barrier until every other live track
+    /// has reached it too, so nothing written after the first call of
+    /// a generation predates the seek.
+    ///
     /// Default: no-op — file/null sinks don't buffer anything past the
     /// muxer's own packet queue.
     fn barrier(&mut self, _kind: crate::BarrierKind) -> Result<()> {
+        Ok(())
+    }
+
+    /// Does this sink present the output to someone who may seek in it
+    /// — a player — rather than write it somewhere? Asked once, after
+    /// [`start`](Self::start), by runs that have a handle
+    /// ([`Executor::spawn`]).
+    ///
+    /// If so, reaching the end of the sources does not end the run:
+    /// playback is still seconds away from what was read last, and the
+    /// user may want to go back. The sink is told through
+    /// [`end_reached`](Self::end_reached), the sources stay open and
+    /// keep answering [`ExecutorHandle::seek`], and the run ends when
+    /// the handle is stopped, aborted or dropped.
+    ///
+    /// A source that fails half-way ends there and then, rather than
+    /// taking what was already read down with it: the frames up to that
+    /// point are delivered like before any other end. The error is what
+    /// [`ExecutorHandle::stop`] returns.
+    ///
+    /// Default: `false` — the run ends by itself with its sources.
+    fn interactive(&self) -> bool {
+        false
+    }
+
+    /// [`interactive`](Self::interactive) sinks only: every track has
+    /// delivered its last frame. Nothing follows unless a seek is
+    /// issued; the next call then comes when that has played out too.
+    fn end_reached(&mut self) -> Result<()> {
         Ok(())
     }
 
@@ -2086,7 +2129,7 @@ impl TrackRuntime {
             }
             Ok(())
         } else {
-            sink.write_frame(self.kind, &frame).map_err(&sinkf)?;
+            sink.write_frame_owned(self.kind, frame).map_err(&sinkf)?;
             stats.frames_written += 1;
             Ok(())
         }
@@ -2806,8 +2849,11 @@ impl ExecutorHandle {
         }
     }
 
-    /// Issue a seek to `(stream_idx, pts)` in `time_base` units. The
-    /// source-pump thread receives the command, calls `demuxer.seek_to`
+    /// Issue a seek to `(stream_idx, pts)` in `time_base` units: the
+    /// index and time base of the [`StreamInfo`] the sink was given in
+    /// [`JobSink::start`].
+    ///
+    /// The source-pump thread receives the command, calls `demuxer.seek_to`
     /// (bytes-shape sources), then broadcasts exactly one barrier on
     /// every route:
     ///
@@ -2822,8 +2868,11 @@ impl ExecutorHandle {
     ///   seek against them is answered with `SeekRejected` too.
     ///
     /// Callers must therefore handle BOTH barrier kinds when matching
-    /// on `generation`. The send itself only fails if the executor
-    /// thread already exited.
+    /// on `generation`. The send itself only fails if the source pump
+    /// has already exited — with an ordinary sink that is as soon as it
+    /// has read the source to its end, with an
+    /// [`interactive`](JobSink::interactive) one not before the run is
+    /// stopped.
     ///
     /// This convenience wrapper discards the generation that the
     /// handle assigns; prefer [`Self::seek_with_generation`] if you
@@ -2892,6 +2941,8 @@ impl ExecutorHandle {
 
     /// True once the background thread has returned (EOF, abort, or
     /// error). Safe to poll concurrently with [`Self::try_progress`].
+    /// With an [`interactive`](JobSink::interactive) sink the end of the
+    /// sources is not the end of the run.
     pub fn has_finished(&self) -> bool {
         self.finished.load(std::sync::atomic::Ordering::SeqCst)
     }

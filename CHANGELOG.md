@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `JobSink::interactive` and `JobSink::end_reached`: a sink someone can
+  seek in keeps the sources open at their end, so that a seek still works
+  when everything has been read. A read error ends the source instead of
+  the run: the frames before it are delivered, `ExecutorHandle::stop`
+  returns it.
+- `JobSink::write_frame_owned`: the runners hand each frame to the sink
+  by value, so a sink that keeps frames need not copy them. The default
+  calls `write_frame`.
+
+### Changed
+
+- The pipelined runner holds a track at a seek barrier until every other
+  live track has reached it, then calls `JobSink::barrier` for all of
+  them back to back: nothing written after the first barrier of a
+  generation predates the seek. Number and order of barriers per track
+  are unchanged.
+
+### Fixed
+
+- `ExecutorHandle::seek` moves the stream whose index and time base the
+  sink was given. They used to reach the demuxer unchanged, whose streams
+  are often in another order.
+- No frame from before a seek follows its barrier on a track with a filter
+  that has extra output ports.
+
 ## [0.2.2](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.1...v0.2.2) - 2026-12-24
 
 ### Other
