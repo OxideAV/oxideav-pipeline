@@ -454,22 +454,17 @@ impl QueueBudget {
         }
     }
 
-    /// Block the calling (demuxer) thread while the in-flight byte total
-    /// is at or above the ceiling. Returns early if `abort` is set so a
-    /// stop/quit doesn't strand the demuxer here. A short park (1 ms)
-    /// between polls keeps a stalled consumer from spinning a core; the
-    /// release path is event-light enough that a condvar would be
+    /// Whether the in-flight byte total is at or above the ceiling, in
+    /// which case the source pump holds off reading its next packet.
+    /// The pump polls this from its own loop (with a 1 ms park) rather
+    /// than blocking in here, so that it keeps looking at the abort
+    /// flag and at its seek channel meanwhile: a source that sat out a
+    /// seek while over the ceiling would leave its tracks without the
+    /// barrier the mux loop holds every other track for. The release
+    /// path is event-light enough that a condvar would be
     /// over-engineering for the ≤16-element queues this guards.
-    fn wait_below_ceiling(&self, abort: &AbortState) {
-        if !self.enabled() {
-            return;
-        }
-        while self.in_flight.load(Ordering::SeqCst) >= self.max {
-            if abort.is_aborted() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
+    fn at_ceiling(&self) -> bool {
+        self.enabled() && self.in_flight.load(Ordering::SeqCst) >= self.max
     }
 }
 
@@ -1113,9 +1108,11 @@ pub(crate) fn run_pipelined_inner(
     // no way to tell the two apart. So a track waits here until every
     // live track has caught up, then all barriers go out together.
     // (With several copies on the way it is the last one that counts:
-    // the track's old frames may still come before it.)
+    // the track's old frames may still come before it. The copies are
+    // counted per generation: with two seeks in flight the copies of
+    // the second can overtake those of the first on a shorter path.)
     let mut parked: Vec<Option<BarrierKind>> = vec![None; total];
-    let mut copies_seen: Vec<usize> = vec![0; total];
+    let mut copies_seen: Vec<Vec<(u32, usize)>> = vec![Vec::new(); total];
     // Tracks that have delivered everything but may come back with a
     // seek (interactive sinks), and whether the sink knows.
     let mut ended: Vec<bool> = vec![false; total];
@@ -1199,11 +1196,25 @@ pub(crate) fn run_pipelined_inner(
                 }
                 Ok(Msg::Barrier(kind)) => {
                     made_progress = true;
-                    copies_seen[i] += 1;
-                    if copies_seen[i] < barrier_copies[i] {
-                        continue;
+                    if barrier_copies[i] > 1 {
+                        let generation = match kind {
+                            BarrierKind::SeekFlush { generation, .. }
+                            | BarrierKind::SeekRejected { generation } => generation,
+                        };
+                        let seen = &mut copies_seen[i];
+                        let pos = match seen.iter().position(|(g, _)| *g == generation) {
+                            Some(pos) => pos,
+                            None => {
+                                seen.push((generation, 0));
+                                seen.len() - 1
+                            }
+                        };
+                        seen[pos].1 += 1;
+                        if seen[pos].1 < barrier_copies[i] {
+                            continue;
+                        }
+                        seen.remove(pos);
                     }
-                    copies_seen[i] = 0;
                     parked[i] = Some(kind);
                     if matches!(kind, BarrierKind::SeekFlush { .. }) {
                         ended[i] = false;
@@ -1410,15 +1421,6 @@ fn run_demuxer_stage(
         if abort.is_aborted() {
             break;
         }
-        // Memory-bounded back-pressure: hold off reading the next packet
-        // while the in-flight packet bytes are at or above the ceiling.
-        // A no-op when no `max_queue_bytes` was set. This sits BEFORE the
-        // seek drain so a parked demuxer still wakes promptly on abort
-        // (the wait itself bails on the abort flag).
-        budget.wait_below_ceiling(&abort);
-        if abort.is_aborted() {
-            break;
-        }
         // Drain any pending seeks before reading the next packet. We
         // ask the demuxer to seek FIRST and broadcast the matching
         // barrier AFTER, so workers see whether the seek landed
@@ -1481,6 +1483,15 @@ fn run_demuxer_stage(
             }
         }
         if at_end {
+            continue;
+        }
+        // Memory-bounded back-pressure: hold off reading the next packet
+        // while the in-flight packet bytes are at or above the ceiling.
+        // A no-op when no `max_queue_bytes` was set. Polled AFTER the
+        // seek drain and through the top of the loop, so a held-off
+        // demuxer still answers seeks and wakes promptly on abort.
+        if budget.at_ceiling() {
+            thread::sleep(Duration::from_millis(1));
             continue;
         }
         match dmx.next_packet() {
@@ -1632,10 +1643,6 @@ fn run_packet_source_stage(
         if abort.is_aborted() {
             break;
         }
-        budget.wait_below_ceiling(&abort);
-        if abort.is_aborted() {
-            break;
-        }
         if let Some(rx) = &seek_rx {
             while let Ok(cmd) = rx.try_recv() {
                 // Seek-owner duty (see `run_demuxer_stage`): a packet
@@ -1655,6 +1662,12 @@ fn run_packet_source_stage(
                     }
                 }
             }
+        }
+        // Byte-ceiling back-pressure, after the seek drain (see
+        // `run_demuxer_stage`).
+        if budget.at_ceiling() {
+            thread::sleep(Duration::from_millis(1));
+            continue;
         }
         match src.next_packet() {
             Ok(pkt) => {
@@ -2416,26 +2429,23 @@ mod tests {
     }
 
     #[test]
-    fn queue_budget_wait_returns_when_below_ceiling() {
-        // Below the ceiling, `wait_below_ceiling` returns immediately —
-        // no parking. (We can't easily assert "blocks then unblocks"
-        // without a second thread; the integration test covers the
-        // back-pressure path end-to-end. Here we just confirm the
-        // no-park fast path.)
-        let abort = AbortState::new();
+    fn queue_budget_at_ceiling_tracks_in_flight_bytes() {
+        // Below the ceiling the source pump reads on; at or above it the
+        // pump holds off (the integration test covers the back-pressure
+        // path end-to-end), and a release lets it go again.
         let b = QueueBudget::new(4096);
         b.admit(100); // 100 < 4096
-        b.wait_below_ceiling(&abort); // must not hang
+        assert!(!b.at_ceiling());
+        b.admit(3996); // 4096 >= 4096
+        assert!(b.at_ceiling());
+        b.release(1);
+        assert!(!b.at_ceiling());
     }
 
     #[test]
-    fn queue_budget_wait_bails_on_abort() {
-        // At/above the ceiling the demuxer would normally park; an abort
-        // must release it so a stop/quit can't strand the demuxer.
-        let abort = AbortState::new();
-        let b = QueueBudget::new(100);
-        b.admit(200); // 200 >= 100 — would park
-        abort.request_abort();
-        b.wait_below_ceiling(&abort); // must return promptly, not hang
+    fn queue_budget_disabled_is_never_at_ceiling() {
+        let b = QueueBudget::new(0);
+        b.admit(u64::MAX);
+        assert!(!b.at_ceiling());
     }
 }
