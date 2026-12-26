@@ -15,10 +15,26 @@
 //!
 //! Init-time fallback ("hardware session creation failed → try the SW
 //! path") is implemented here: on `Err` from the highest-priority
-//! factory, the next candidate is attempted; the last error is
-//! surfaced if every candidate fails. To opt out of the SW fallback
-//! when the pipeline truly needs hardware, set
+//! factory, the next candidate is attempted. To opt out of the SW
+//! fallback when the pipeline truly needs hardware, set
 //! `CodecPreferences { require_hardware: true, .. }`.
+//!
+//! # The error reported when every candidate fails
+//!
+//! One error is surfaced, chosen by the same rule at every fallback
+//! site (decoder construction, a hardware decoder replaced before its
+//! first frame, encoder construction), so the answer does not depend
+//! on the order of the preferences or on which hardware the host has:
+//!
+//! 1. the error of a software implementation wins over the error of a
+//!    hardware-accelerated one — a hardware engine refusing a stream
+//!    says what that engine takes, a software implementation refusing
+//!    it describes the stream;
+//! 2. then the more specific kind wins: an error describing the input
+//!    (`InvalidData`, `ResourceExhausted`) over an unclassified one
+//!    (`Io`, `Other`, …), over `Unsupported`, over `CodecNotFound` /
+//!    `FormatNotFound`;
+//! 3. between errors equal on both counts, the candidate tried last.
 
 use std::collections::VecDeque;
 
@@ -96,6 +112,69 @@ impl CodecPreferences {
         } else {
             caps.priority
         }
+    }
+}
+
+/// How much an error says about the stream, for the rule in the
+/// [module docs](self): higher wins.
+fn kind_rank(e: &Error) -> u8 {
+    match e {
+        Error::InvalidData(_) | Error::ResourceExhausted(_) => 3,
+        Error::Unsupported(_) => 1,
+        Error::CodecNotFound(_) | Error::FormatNotFound(_) => 0,
+        _ => 2,
+    }
+}
+
+/// A second value of the same error (`Error` is not `Clone`): same
+/// variant and message.
+fn duplicate(e: &Error) -> Error {
+    match e {
+        Error::Io(io) => Error::Io(std::io::Error::new(io.kind(), io.to_string())),
+        Error::Unsupported(m) => Error::Unsupported(m.clone()),
+        Error::InvalidData(m) => Error::InvalidData(m.clone()),
+        Error::Eof => Error::Eof,
+        Error::NeedMore => Error::NeedMore,
+        Error::FormatNotFound(m) => Error::FormatNotFound(m.clone()),
+        Error::CodecNotFound(m) => Error::CodecNotFound(m.clone()),
+        Error::ResourceExhausted(m) => Error::ResourceExhausted(m.clone()),
+        Error::Other(m) => Error::Other(m.clone()),
+    }
+}
+
+/// Position of a candidate's error in the rule of the
+/// [module docs](self): software before hardware, then the kind.
+type Rank = (bool, u8);
+
+fn rank(hardware: bool, e: &Error) -> Rank {
+    (!hardware, kind_rank(e))
+}
+
+/// The errors of the candidates that failed, reduced to the one to
+/// report (see the [module docs](self)).
+#[derive(Default)]
+struct Failures {
+    best: Option<(Rank, Error)>,
+}
+
+impl Failures {
+    /// Record the error of the candidate tried after every one
+    /// recorded so far. `true` when it is now the one to report.
+    fn record(&mut self, hardware: bool, e: Error) -> bool {
+        let r = rank(hardware, &e);
+        if self.best.as_ref().is_some_and(|(b, _)| *b > r) {
+            return false;
+        }
+        self.best = Some((r, e));
+        true
+    }
+
+    fn is_empty(&self) -> bool {
+        self.best.is_none()
+    }
+
+    fn into_error(self) -> Option<Error> {
+        self.best.map(|(_, e)| e)
     }
 }
 
@@ -199,8 +278,21 @@ pub fn make_decoder(reg: &CodecRegistry, params: &CodecParameters) -> Result<Box
 /// Build a decoder for `params` honouring `prefs`. Walks every
 /// implementation registered for `params.codec_id` in increasing
 /// effective-priority order, skipping any excluded by the prefs, then
-/// tries each factory until one returns `Ok`. The last error is
-/// surfaced if every candidate fails.
+/// tries each factory until one returns `Ok`.
+///
+/// # Errors
+///
+/// `CodecNotFound` when nothing registered decodes `params.codec_id`
+/// under `prefs`. When every candidate fails, one of their errors: a
+/// software implementation's over a hardware-accelerated one's, then
+/// the kind that says most about the stream (`InvalidData` /
+/// `ResourceExhausted`, over other kinds, over `Unsupported`, over
+/// `CodecNotFound` / `FormatNotFound`), then the candidate tried last.
+/// The result is the same whichever order the preferences put the
+/// candidates in. The rule also covers a hardware decoder that fails
+/// before its first frame and whose replacements all fail: the error
+/// of `send_packet` / `receive_frame` / `flush` is then chosen among
+/// every candidate tried, the ones refused at construction included.
 pub fn make_decoder_with(
     reg: &CodecRegistry,
     params: &CodecParameters,
@@ -210,29 +302,44 @@ pub fn make_decoder_with(
         return Err(Error::CodecNotFound(params.codec_id.to_string()));
     }
     let ranked = ranked_implementations(reg, params, prefs, Side::Decode, true);
-    let mut last_err: Option<Error> = None;
+    let mut failures = Failures::default();
     for (n, imp) in ranked.iter().enumerate() {
         match (imp.make_decoder.unwrap())(params) {
             Ok(d) => {
-                let rest: Vec<DecoderFactory> = ranked[n + 1..]
+                let rest: Vec<Candidate> = ranked[n + 1..]
                     .iter()
-                    .filter_map(|i| i.make_decoder)
+                    .filter_map(|i| Some((i.make_decoder?, i.caps.hardware_accelerated)))
                     .collect();
-                if imp.caps.hardware_accelerated && !rest.is_empty() {
-                    return Ok(Box::new(FallbackDecoder::new(d, rest, params.clone())));
+                // A hardware decoder may still refuse the stream on its
+                // first packets: it keeps the candidates left to try,
+                // and the errors of the ones already refused so that
+                // the error reported in the end follows the same rule.
+                if imp.caps.hardware_accelerated && !(rest.is_empty() && failures.is_empty()) {
+                    return Ok(Box::new(FallbackDecoder::new(
+                        d,
+                        rest,
+                        params.clone(),
+                        failures,
+                    )));
                 }
                 return Ok(d);
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                failures.record(imp.caps.hardware_accelerated, e);
+            }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
+    Err(failures.into_error().unwrap_or_else(|| {
         Error::CodecNotFound(format!(
             "no decoder for {} accepts the requested parameters",
             params.codec_id
         ))
     }))
 }
+
+/// A decoder implementation still to try: its factory and whether it
+/// is hardware-accelerated.
+type Candidate = (DecoderFactory, bool);
 
 /// Packets a [`FallbackDecoder`] keeps for replay before its decoder
 /// has produced a frame; past this the decoder is trusted as-is.
@@ -250,10 +357,18 @@ const FALLBACK_REPLAY_PACKETS: usize = 64;
 /// moves on to the next candidate implementation (in the same
 /// preference order) and replays them, so the stream still decodes.
 /// After the first frame every call goes straight to the decoder.
+///
+/// When no candidate is left, the error returned is chosen among every
+/// candidate tried (the ones [`make_decoder_with`] saw refuse
+/// construction included) by the rule of the [module docs](self).
 struct FallbackDecoder {
     current: Box<dyn Decoder>,
+    /// `current` is a hardware-accelerated implementation.
+    current_hardware: bool,
     /// Remaining candidates, in preference order.
-    rest: VecDeque<DecoderFactory>,
+    rest: VecDeque<Candidate>,
+    /// Errors of the candidates given up on so far.
+    discarded: Failures,
     params: CodecParameters,
     codec_id: CodecId,
     ctx: Option<ExecutionContext>,
@@ -267,11 +382,20 @@ struct FallbackDecoder {
 }
 
 impl FallbackDecoder {
-    fn new(current: Box<dyn Decoder>, rest: Vec<DecoderFactory>, params: CodecParameters) -> Self {
+    /// `current` is a hardware decoder; `discarded` holds the errors of
+    /// the candidates tried before it.
+    fn new(
+        current: Box<dyn Decoder>,
+        rest: Vec<Candidate>,
+        params: CodecParameters,
+        discarded: Failures,
+    ) -> Self {
         Self {
             codec_id: current.codec_id().clone(),
             current,
+            current_hardware: true,
             rest: rest.into(),
+            discarded,
             params,
             ctx: None,
             replay: Vec::new(),
@@ -282,15 +406,19 @@ impl FallbackDecoder {
     }
 
     /// Switch to the next candidate that accepts every buffered packet
-    /// (and the flush, when one was signalled). `Err(first)` when no
-    /// candidate is left — the caller surfaces the original error.
+    /// (and the flush, when one was signalled); `first` is the error
+    /// of the decoder in place. When no candidate is left, `Err` with
+    /// the error to report among `first`, the candidates tried here
+    /// and the ones given up on earlier.
     fn fall_back(&mut self, first: Error) -> Result<()> {
-        let mut err = first;
-        while let Some(factory) = self.rest.pop_front() {
+        // Whether the best discarded error is from a candidate tried
+        // in this call, hence after the decoder that raised `first`.
+        let mut later = false;
+        while let Some((factory, hardware)) = self.rest.pop_front() {
             let mut d = match factory(&self.params) {
                 Ok(d) => d,
                 Err(e) => {
-                    err = e;
+                    later |= self.discarded.record(hardware, e);
                     continue;
                 }
             };
@@ -311,23 +439,32 @@ impl FallbackDecoder {
             })();
             match replayed {
                 Ok(()) => {
+                    self.discarded.record(self.current_hardware, first);
                     self.current = d;
+                    self.current_hardware = hardware;
                     self.pending = pending;
                     if !self.pending.is_empty() {
                         self.commit();
                     }
                     return Ok(());
                 }
-                Err(e) => err = e,
+                Err(e) => later |= self.discarded.record(hardware, e),
             }
         }
-        Err(err)
+        // The decoder in place stays: its error is not recorded, so a
+        // later call compares its next error afresh.
+        let own = rank(self.current_hardware, &first);
+        match &self.discarded.best {
+            Some((r, e)) if *r > own || (*r == own && later) => Err(duplicate(e)),
+            _ => Err(first),
+        }
     }
 
     fn commit(&mut self) {
         self.committed = true;
         self.replay = Vec::new();
         self.rest.clear();
+        self.discarded = Failures::default();
     }
 }
 
@@ -425,6 +562,16 @@ pub fn make_encoder(reg: &CodecRegistry, params: &CodecParameters) -> Result<Box
 
 /// Build an encoder for `params` honouring `prefs`. Same shape as
 /// [`make_decoder_with`].
+///
+/// # Errors
+///
+/// `CodecNotFound` when nothing registered encodes `params.codec_id`
+/// under `prefs`. When every candidate fails, one of their errors,
+/// chosen as in [`make_decoder_with`]: a software implementation's
+/// over a hardware-accelerated one's, then the kind that says most
+/// about the request (`InvalidData` / `ResourceExhausted`, over other
+/// kinds, over `Unsupported`, over `CodecNotFound` / `FormatNotFound`),
+/// then the candidate tried last.
 pub fn make_encoder_with(
     reg: &CodecRegistry,
     params: &CodecParameters,
@@ -453,7 +600,9 @@ fn select_encoder(
         return Err(Error::CodecNotFound(params.codec_id.to_string()));
     }
     let ranked = ranked_implementations(reg, params, prefs, Side::Encode, true);
-    let mut last_err: Option<Error> = None;
+    let mut failures = Failures::default();
+    // Reported only when no candidate got as far as its factory.
+    let mut options_err: Option<Error> = None;
     // Some encoders still parse a custom option bag without publishing
     // a schema. Where a schema exists, a fallback without one must not
     // silently discard the caller's options.
@@ -468,17 +617,17 @@ fn select_encoder(
                 imp.encoder_options_schema.unwrap_or_default(),
             )
         {
-            if last_err.is_none() {
-                last_err = Some(err);
-            }
+            options_err.get_or_insert(err);
             continue;
         }
         match (imp.make_encoder.unwrap())(params) {
             Ok(e) => return Ok(e),
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                failures.record(imp.caps.hardware_accelerated, e);
+            }
         }
     }
-    Err(last_err.unwrap_or_else(|| {
+    Err(failures.into_error().or(options_err).unwrap_or_else(|| {
         Error::CodecNotFound(format!(
             "no encoder for {} accepts the requested parameters",
             params.codec_id
@@ -803,5 +952,401 @@ mod tests {
                 .implementation,
             "x_sw"
         );
+    }
+
+    // ---- The error reported when every candidate fails ----
+
+    /// A decoder that takes construction and then fails every packet
+    /// with `unsupported: session refused` (a lazily opened hardware
+    /// session).
+    struct LazyRefusal(CodecId);
+    impl Decoder for LazyRefusal {
+        fn codec_id(&self) -> &CodecId {
+            &self.0
+        }
+        fn send_packet(&mut self, _: &Packet) -> Result<()> {
+            Err(Error::unsupported("session refused"))
+        }
+        fn receive_frame(&mut self) -> Result<Frame> {
+            Err(Error::NeedMore)
+        }
+        fn flush(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// One stub implementation of codec `x`: `(name, hardware,
+    /// registered priority, how it fails)`.
+    #[derive(Clone, Copy)]
+    enum Fails {
+        Invalid,
+        Unsupported,
+        NotFound,
+        Other,
+        /// Construction succeeds; every packet is refused.
+        Lazily,
+    }
+
+    fn stub_registry(stubs: &[(&str, bool, i32, Fails)]) -> CodecRegistry {
+        let mut reg = CodecRegistry::new();
+        for &(name, hw, priority, fails) in stubs {
+            let caps = CodecCapabilities::audio(name)
+                .with_hardware(hw)
+                .with_priority(priority);
+            let info = CodecInfo::new(CodecId::new("x")).capabilities(caps);
+            // Factories are plain function pointers: the message names
+            // the kind and whether the stub is hardware, the tests tell
+            // the candidates apart by it.
+            let info = match (fails, hw) {
+                (Fails::Invalid, false) => info
+                    .decoder(|_| Err(Error::invalid("sw")))
+                    .encoder(|_| Err(Error::invalid("sw"))),
+                (Fails::Invalid, true) => info
+                    .decoder(|_| Err(Error::invalid("hw")))
+                    .encoder(|_| Err(Error::invalid("hw"))),
+                (Fails::Unsupported, false) => info
+                    .decoder(|_| Err(Error::unsupported("sw")))
+                    .encoder(|_| Err(Error::unsupported("sw"))),
+                (Fails::Unsupported, true) => info
+                    .decoder(|_| Err(Error::unsupported("hw")))
+                    .encoder(|_| Err(Error::unsupported("hw"))),
+                (Fails::NotFound, false) => info
+                    .decoder(|_| Err(Error::CodecNotFound("sw".into())))
+                    .encoder(|_| Err(Error::CodecNotFound("sw".into()))),
+                (Fails::NotFound, true) => info
+                    .decoder(|_| Err(Error::CodecNotFound("hw".into())))
+                    .encoder(|_| Err(Error::CodecNotFound("hw".into()))),
+                (Fails::Other, false) => info
+                    .decoder(|_| Err(Error::other("sw")))
+                    .encoder(|_| Err(Error::other("sw"))),
+                (Fails::Other, true) => info
+                    .decoder(|_| Err(Error::other("hw")))
+                    .encoder(|_| Err(Error::other("hw"))),
+                (Fails::Lazily, _) => {
+                    info.decoder(|p| Ok(Box::new(LazyRefusal(p.codec_id.clone()))))
+                }
+            };
+            reg.register(info);
+        }
+        reg
+    }
+
+    /// The error of building a decoder and, when one is built, of
+    /// feeding it one packet; the same for the encoder side (stubs
+    /// that fail lazily have no encoder).
+    fn decode_error(reg: &CodecRegistry, prefs: &CodecPreferences) -> String {
+        let params = CodecParameters::audio(CodecId::new("x"));
+        match make_decoder_with(reg, &params, prefs) {
+            Err(e) => e.to_string(),
+            Ok(mut d) => d
+                .send_packet(&Packet::new(0, TimeBase::new(1, 1000), vec![1]))
+                .expect_err("every stub fails")
+                .to_string(),
+        }
+    }
+
+    fn encode_error(reg: &CodecRegistry, prefs: &CodecPreferences) -> String {
+        let params = CodecParameters::audio(CodecId::new("x"));
+        match make_encoder_with(reg, &params, prefs) {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("every stub fails"),
+        }
+    }
+
+    fn prefer(name: &str) -> CodecPreferences {
+        CodecPreferences {
+            prefer: vec![name.into()],
+            boost: 1_000_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_software_error_is_reported_in_either_order() {
+        // The hostile-stream shape: software calls the data invalid,
+        // the hardware bridge calls it unsupported.
+        for (sw_priority, hw_priority) in [(1, 100), (100, 1)] {
+            let reg = stub_registry(&[
+                ("x_sw", false, sw_priority, Fails::Invalid),
+                ("x_hw", true, hw_priority, Fails::Unsupported),
+            ]);
+            for prefs in [CodecPreferences::default(), prefer("x_sw"), prefer("x_hw")] {
+                assert_eq!(decode_error(&reg, &prefs), "invalid data: sw");
+                assert_eq!(encode_error(&reg, &prefs), "invalid data: sw");
+            }
+        }
+    }
+
+    #[test]
+    fn software_wins_even_with_the_less_specific_kind() {
+        for (sw_priority, hw_priority) in [(1, 100), (100, 1)] {
+            let reg = stub_registry(&[
+                ("x_sw", false, sw_priority, Fails::Unsupported),
+                ("x_hw", true, hw_priority, Fails::Invalid),
+            ]);
+            let prefs = CodecPreferences::default();
+            assert_eq!(decode_error(&reg, &prefs), "unsupported: sw");
+            assert_eq!(encode_error(&reg, &prefs), "unsupported: sw");
+        }
+    }
+
+    #[test]
+    fn among_software_candidates_the_data_describing_kind_wins() {
+        // Every permutation of three software candidates of different
+        // kinds, plus a hardware one that would win on kind alone.
+        let kinds = [Fails::Invalid, Fails::Unsupported, Fails::NotFound];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let reg = stub_registry(&[
+                ("a", false, 10, kinds[order[0]]),
+                ("b", false, 20, kinds[order[1]]),
+                ("c", false, 30, kinds[order[2]]),
+            ]);
+            let prefs = CodecPreferences::default();
+            assert_eq!(decode_error(&reg, &prefs), "invalid data: sw");
+            assert_eq!(encode_error(&reg, &prefs), "invalid data: sw");
+        }
+        // The full ladder, two at a time.
+        for (better, worse, want) in [
+            (Fails::Invalid, Fails::Other, "invalid data: sw"),
+            (Fails::Other, Fails::Unsupported, "sw"),
+            (Fails::Unsupported, Fails::NotFound, "unsupported: sw"),
+        ] {
+            for (p_better, p_worse) in [(1, 2), (2, 1)] {
+                let reg =
+                    stub_registry(&[("a", false, p_better, better), ("b", false, p_worse, worse)]);
+                let prefs = CodecPreferences::default();
+                assert_eq!(decode_error(&reg, &prefs), want);
+                assert_eq!(encode_error(&reg, &prefs), want);
+            }
+        }
+        // Hardware candidates among themselves follow the same ladder.
+        for (p_a, p_b) in [(1, 2), (2, 1)] {
+            let reg = stub_registry(&[
+                ("a", true, p_a, Fails::Invalid),
+                ("b", true, p_b, Fails::Unsupported),
+            ]);
+            let prefs = CodecPreferences::default();
+            assert_eq!(decode_error(&reg, &prefs), "invalid data: hw");
+            assert_eq!(encode_error(&reg, &prefs), "invalid data: hw");
+        }
+    }
+
+    #[test]
+    fn a_single_candidate_reports_its_own_error() {
+        for (hw, fails, want) in [
+            (false, Fails::Invalid, "invalid data: sw"),
+            (false, Fails::Unsupported, "unsupported: sw"),
+            (false, Fails::NotFound, "codec not found: sw"),
+            (false, Fails::Other, "sw"),
+            (true, Fails::Invalid, "invalid data: hw"),
+            (true, Fails::Unsupported, "unsupported: hw"),
+            (true, Fails::NotFound, "codec not found: hw"),
+            (true, Fails::Other, "hw"),
+        ] {
+            let reg = stub_registry(&[("only", hw, 10, fails)]);
+            let prefs = CodecPreferences::default();
+            assert_eq!(decode_error(&reg, &prefs), want);
+            assert_eq!(encode_error(&reg, &prefs), want);
+        }
+        // Preferences leaving one candidate: its error, whatever the
+        // excluded one would have said.
+        let reg = stub_registry(&[
+            ("x_sw", false, 1, Fails::Invalid),
+            ("x_hw", true, 2, Fails::Unsupported),
+        ]);
+        let hw_only = CodecPreferences::default().with_require_hardware(true);
+        assert_eq!(decode_error(&reg, &hw_only), "unsupported: hw");
+        assert_eq!(encode_error(&reg, &hw_only), "unsupported: hw");
+        let sw_only = CodecPreferences::default().with_no_hardware(true);
+        assert_eq!(decode_error(&reg, &sw_only), "invalid data: sw");
+        assert_eq!(encode_error(&reg, &sw_only), "invalid data: sw");
+    }
+
+    #[test]
+    fn equal_candidates_report_the_one_tried_last() {
+        let id = CodecId::new("x");
+        let mut reg = CodecRegistry::new();
+        reg.register(
+            CodecInfo::new(id.clone())
+                .capabilities(CodecCapabilities::audio("first").with_priority(1))
+                .decoder(|_| Err(Error::invalid("first")))
+                .encoder(|_| Err(Error::invalid("first"))),
+        );
+        reg.register(
+            CodecInfo::new(id)
+                .capabilities(CodecCapabilities::audio("second").with_priority(2))
+                .decoder(|_| Err(Error::invalid("second")))
+                .encoder(|_| Err(Error::invalid("second"))),
+        );
+        let prefs = CodecPreferences::default();
+        assert_eq!(decode_error(&reg, &prefs), "invalid data: second");
+        assert_eq!(encode_error(&reg, &prefs), "invalid data: second");
+        assert_eq!(decode_error(&reg, &prefer("second")), "invalid data: first");
+        assert_eq!(encode_error(&reg, &prefer("second")), "invalid data: first");
+    }
+
+    #[test]
+    fn a_hardware_session_refused_on_its_first_packet_reports_the_software_error() {
+        // The hardware decoder takes construction and refuses the
+        // stream on the first packet; the software one refuses at
+        // construction. Whichever was tried first, the software error
+        // is what the caller sees.
+        for (sw_priority, hw_priority) in [(1, 100), (100, 1)] {
+            let reg = stub_registry(&[
+                ("x_sw", false, sw_priority, Fails::Invalid),
+                ("x_hw", true, hw_priority, Fails::Lazily),
+            ]);
+            let prefs = CodecPreferences::default();
+            let params = CodecParameters::audio(CodecId::new("x"));
+            let mut d = make_decoder_with(&reg, &params, &prefs).unwrap();
+            let tb = TimeBase::new(1, 1000);
+            // Stable over repeated calls.
+            for _ in 0..3 {
+                let e = d.send_packet(&Packet::new(0, tb, vec![1])).unwrap_err();
+                assert_eq!(e.to_string(), "invalid data: sw");
+            }
+        }
+        // No software candidate at all: the hardware error, unchanged.
+        let reg = stub_registry(&[("x_hw", true, 1, Fails::Lazily)]);
+        assert_eq!(
+            decode_error(&reg, &CodecPreferences::default()),
+            "unsupported: session refused"
+        );
+    }
+
+    #[test]
+    fn a_replacement_failing_later_reports_its_current_error() {
+        // Hardware refuses the first packet, software takes over and
+        // then fails packets itself: each call reports the error of
+        // that call, not a stored one.
+        struct Picky(CodecId);
+        impl Decoder for Picky {
+            fn codec_id(&self) -> &CodecId {
+                &self.0
+            }
+            fn send_packet(&mut self, p: &Packet) -> Result<()> {
+                match p.data[0] {
+                    0 => Ok(()),
+                    n => Err(Error::invalid(format!("packet {n}"))),
+                }
+            }
+            fn receive_frame(&mut self) -> Result<Frame> {
+                Err(Error::NeedMore)
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let id = CodecId::new("x");
+        let mut reg = CodecRegistry::new();
+        reg.register(
+            CodecInfo::new(id.clone())
+                .capabilities(
+                    CodecCapabilities::audio("x_hw")
+                        .with_hardware(true)
+                        .with_priority(1),
+                )
+                .decoder(|p| Ok(Box::new(LazyRefusal(p.codec_id.clone())))),
+        );
+        reg.register(
+            CodecInfo::new(id.clone())
+                .capabilities(CodecCapabilities::audio("x_sw").with_priority(2))
+                .decoder(|p| Ok(Box::new(Picky(p.codec_id.clone())))),
+        );
+        let mut d = make_decoder(&reg, &CodecParameters::audio(id)).unwrap();
+        let tb = TimeBase::new(1, 1000);
+        d.send_packet(&Packet::new(0, tb, vec![0])).unwrap();
+        for n in [5u8, 6] {
+            // The buffered packets are replayed into no further
+            // candidate; the software decoder's own error surfaces.
+            let e = d.send_packet(&Packet::new(0, tb, vec![n])).unwrap_err();
+            assert_eq!(e.to_string(), format!("invalid data: packet {n}"));
+        }
+    }
+
+    #[test]
+    fn success_tries_candidates_in_preference_order_and_no_further() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static FIRST: AtomicUsize = AtomicUsize::new(0);
+        static SECOND: AtomicUsize = AtomicUsize::new(0);
+        static THIRD: AtomicUsize = AtomicUsize::new(0);
+        let id = CodecId::new("x");
+        let mut reg = CodecRegistry::new();
+        reg.register(
+            CodecInfo::new(id.clone())
+                .capabilities(CodecCapabilities::audio("first").with_priority(1))
+                .decoder(|_| {
+                    FIRST.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::invalid("first"))
+                }),
+        );
+        reg.register(
+            CodecInfo::new(id.clone())
+                .capabilities(CodecCapabilities::audio("second").with_priority(2))
+                .decoder(|p| {
+                    SECOND.fetch_add(1, Ordering::SeqCst);
+                    Ok(Box::new(Echo(p.codec_id.clone(), VecDeque::new())))
+                }),
+        );
+        reg.register(
+            CodecInfo::new(id.clone())
+                .capabilities(
+                    CodecCapabilities::audio("third")
+                        .with_hardware(true)
+                        .with_priority(3),
+                )
+                .decoder(|_| {
+                    THIRD.fetch_add(1, Ordering::SeqCst);
+                    Err(Error::unsupported("third"))
+                }),
+        );
+        let mut d = make_decoder(&reg, &CodecParameters::audio(id)).unwrap();
+        d.send_packet(&Packet::new(0, TimeBase::new(1, 1000), vec![4]))
+            .unwrap();
+        assert_eq!(samples_of(&mut *d), vec![4]);
+        assert_eq!(FIRST.load(Ordering::SeqCst), 1);
+        assert_eq!(SECOND.load(Ordering::SeqCst), 1);
+        assert_eq!(THIRD.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failures_keep_the_error_to_report() {
+        let mut f = Failures::default();
+        assert!(f.is_empty());
+        assert!(f.record(true, Error::unsupported("hw")));
+        assert!(f.record(false, Error::CodecNotFound("sw".into())));
+        assert!(!f.record(true, Error::invalid("hw")));
+        assert!(f.record(false, Error::unsupported("sw")));
+        assert!(!f.record(false, Error::FormatNotFound("sw".into())));
+        assert!(f.record(false, Error::ResourceExhausted("sw".into())));
+        assert!(f.record(false, Error::invalid("sw")));
+        assert!(!f.record(false, Error::other("sw")));
+        assert_eq!(f.into_error().unwrap().to_string(), "invalid data: sw");
+    }
+
+    #[test]
+    fn a_duplicated_error_keeps_variant_and_message() {
+        for e in [
+            Error::Io(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+            Error::unsupported("u"),
+            Error::invalid("i"),
+            Error::Eof,
+            Error::NeedMore,
+            Error::FormatNotFound("f".into()),
+            Error::CodecNotFound("c".into()),
+            Error::ResourceExhausted("r".into()),
+            Error::other("o"),
+        ] {
+            let d = duplicate(&e);
+            assert_eq!(std::mem::discriminant(&d), std::mem::discriminant(&e));
+            assert_eq!(d.to_string(), e.to_string());
+        }
     }
 }

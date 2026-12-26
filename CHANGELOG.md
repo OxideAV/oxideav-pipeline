@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The error reported when every candidate implementation fails no
+  longer depends on the order the preferences try them in, nor on which
+  hardware bridges the host has. `make_decoder_with`, `make_encoder_with`
+  and the replacement of a hardware decoder before its first frame now
+  report a software implementation's error over a hardware-accelerated
+  one's, then the kind that says most about the stream (`InvalidData` /
+  `ResourceExhausted`, over other kinds, over `Unsupported`, over
+  `CodecNotFound` / `FormatNotFound`), then the candidate tried last.
+  Before, the last candidate's error was reported: with software-first
+  preferences a stream the software decoder called invalid came out as
+  the hardware bridge's "unsupported". Candidates are tried in the same
+  order and no additional one is constructed.
+
 ## [0.2.3](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.2...v0.2.3) - 2026-12-26
 
 ### Fixed
