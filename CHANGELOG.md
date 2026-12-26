@@ -14,6 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   when everything has been read. A read error ends the source instead of
   the run: the frames before it are delivered, `ExecutorHandle::stop`
   returns it.
+- `JobSink::write_frame_owned`: the runners hand each frame to the sink
+  by value, so a sink that keeps frames need not copy them. The default
+  calls `write_frame`.
+
+### Changed
+
+- The pipelined runner holds a track at a seek barrier until every other
+  live track has reached it, then calls `JobSink::barrier` for all of
+  them back to back: nothing written after the first barrier of a
+  generation predates the seek. Number and order of barriers per track
+  are unchanged.
 
 ### Fixed
 
