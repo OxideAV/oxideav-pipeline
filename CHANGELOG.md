@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.3...v0.2.4) - 2026-12-26
+
+### Other
+
+- Report the most informative error when every codec candidate fails
+
 ### Fixed
 
 - The error reported when every candidate implementation fails no
