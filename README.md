@@ -179,6 +179,38 @@ serial and pipelined, `transcode_simple*`, `Pipeline` routes).
 The pre-roll to the first picture still runs for decoders that answer
 `None` until they have decoded something.
 
+## Surface frames
+
+A `Frame::Surface` (`oxideav-core`, module `surface`) is a decoded
+picture left in the decoder's own buffer — what a hardware decoder can
+hand to a display without copying. The executor's rules (module
+`surface`):
+
+* **Only a sink that asked gets one.** `JobSink::accepted_surfaces()`
+  lists the kinds a sink takes; the default is none. The executor passes
+  the list to a video track's decoder
+  (`CodecParameters::accepted_surfaces`) only when that decoder's frames
+  go straight to the sink — no filter, conversion or encoder behind it.
+  Every other decoder is built without it and returns frames in memory.
+  A sink that asked still has to take `Frame::Video`.
+* **One place turns a surface back into bytes:** `surface_to_memory`.
+  Filters, pixel-format conversions, encoders and sinks that did not
+  list a surface's kind all receive their frames through it, so a
+  surface from anywhere (a frame source producing them) is read back,
+  never skipped. Read-back failures are attributed to
+  `FailureStage::Convert` (serial) or the stage that hit them.
+* **Surfaces in the queues are bounded and counted.** A queued surface
+  pins a decoder buffer. The pipelined runner lets at most
+  `ChannelCaps::surfaces` (default 4, `with_surfaces(n)`) surfaces of a
+  track wait between its decode stage and the sink — the decode stage
+  holds the next one until the sink has taken one — and reports the
+  current total in `Progress::queue_surfaces`. Once handed to the sink a
+  surface is the sink's to bound. The serial runner has no queue.
+
+For a sink that does not ask nothing changes and nothing is added per
+frame: `benches/decode_sink.rs` measures the decode → sink path (see
+[Benchmarks](#benchmarks)). See `tests/surface_frames.rs`.
+
 ## Codec thread budgets
 
 `oxideav-core` codecs run serial until they are handed an
@@ -232,6 +264,14 @@ micro-benchmarks over the graph-resolution cold path (`Job::from_json`
 jobs) plus `Dag::describe` and the `TrackInput::walk` / `leaf`
 accessors. Pure in-memory jobs; no fixtures, no codecs.
 
+`cargo bench -p oxideav-pipeline --bench decode_sink` — the decode →
+sink path of the executor (serial and pipelined) on a synthetic stream:
+2000 pictures per run from a stub demuxer and decoder into a counting
+sink, at 16×16 (the framework's own cost per picture) and 1920×1080
+(next to a realistic allocation and fill), each also with a sink that
+asks for surfaces. The figure to watch when something is added to the
+path every decoded picture takes.
+
 ## Per-packet decoder error tolerance
 
 A decoder error on a single packet (e.g. an AAC frame with a recoverable
@@ -256,7 +296,7 @@ fires. See `tests/seek_flush_carries_landed_pts.rs`.
 
 ## Channel-depth budget
 
-`Executor::with_channel_caps(ChannelCaps { packets, frames })` overrides
+`Executor::with_channel_caps(ChannelCaps::new(packets, frames))` overrides
 the per-track packet- and frame-channel depth for the pipelined runner.
 Defaults are 16 packets / 8 frames — back-pressures a stalled consumer
 before memory blows up, large enough to amortise the channel mutex cost

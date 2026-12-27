@@ -24,7 +24,7 @@ use oxideav_core::{
     CodecId, CodecParameters, CodecRegistry, Decoder, Demuxer, Encoder, Error, ExecutionContext,
     FilterContext, FilterRegistry, Frame, FrameSource, MediaType, Packet, PacketSource,
     PixelFormat, PortParams, PortSpec, Rational, ReadSeek, Result, RuntimeContext, SampleFormat,
-    SourceOutput, StreamFilter, StreamInfo, TimeBase,
+    SourceOutput, StreamFilter, StreamInfo, SurfaceKind, TimeBase,
 };
 use oxideav_pixfmt::{ConvertOptions, convert as pixfmt_convert};
 
@@ -38,6 +38,7 @@ use crate::schema::{Job, is_reserved_sink};
 use crate::selection::{CodecPreferences, make_decoder_with, make_route_encoder};
 use crate::sinks::{FileSink, NullSink, StagedOutput, check_job_output};
 use crate::staged;
+use crate::surface::{surface_for, surface_to_memory};
 
 /// User-installable factory that builds a [`FrameSource`] for a
 /// [`DagNode::Render3D`] node. Pipeline does not depend on
@@ -148,6 +149,29 @@ pub trait JobSink {
     }
     /// Drain any remaining internal state and finalise the output.
     fn finish(&mut self) -> Result<()>;
+
+    /// The kinds of [`Frame::Surface`] this sink takes in
+    /// [`write_frame`](Self::write_frame) /
+    /// [`write_frame_owned`](Self::write_frame_owned), in order of
+    /// preference. Asked once, before the decoders are built.
+    ///
+    /// Default: none — the sink only ever receives pictures in memory
+    /// (`Frame::Video`), exactly as before surfaces existed.
+    ///
+    /// A sink that lists kinds (a player that can present a hardware
+    /// buffer directly) may receive video pictures as surfaces of those
+    /// kinds, and only of those: the executor asks the decoder for them
+    /// when the decoder's frames reach this sink with no filter,
+    /// conversion or encoder in between, and reads back
+    /// ([`surface_to_memory`]) any surface of
+    /// a kind the sink did not list. Such a sink must keep accepting
+    /// `Frame::Video` — a decoder without surface support, or a track
+    /// with a filter on it, still delivers memory frames. A surface the
+    /// sink holds pins a decoder buffer: keep the sink's own queue of
+    /// them short and bounded (see [`crate::surface`]).
+    fn accepted_surfaces(&self) -> Vec<SurfaceKind> {
+        Vec::new()
+    }
 
     /// A stream of this output changed its parameters mid-stream:
     /// `params` describes every frame (raw-frame outputs) or packet
@@ -755,6 +779,7 @@ impl<'a> Executor<'a> {
         // Resolve each pipeline's stream index now that we can inspect
         // the source's stream list. For frame sources `select_stream`
         // always returns the synthetic index 0.
+        let sink_surfaces = self.sink_surfaces(name);
         for pl in &mut pipelines {
             let pump = sources_by_uri.get(&pl.source_uri).ok_or_else(|| {
                 prep(Error::invalid(format!(
@@ -772,6 +797,7 @@ impl<'a> Executor<'a> {
                 .ok_or_else(|| prep(Error::invalid("selected stream not in source")))?;
             pl.input_params = info.params.clone();
             pl.input_time_base = info.time_base;
+            pl.plan_surfaces(&sink_surfaces);
         }
 
         // Drop pumps no track of THIS output uses — the DAG probe in
@@ -1290,6 +1316,7 @@ impl<'a> Executor<'a> {
         // one TrackRuntime per source stream. Done after sources open
         // so the stream kinds are authoritative.
         pipelines = expand_all_tracks_pump(pipelines, &sources_by_uri);
+        let sink_surfaces = self.sink_surfaces(name);
         for pl in &mut pipelines {
             let pump = sources_by_uri.get(&pl.source_uri).ok_or_else(|| {
                 Error::invalid(format!(
@@ -1306,6 +1333,7 @@ impl<'a> Executor<'a> {
                 .ok_or_else(|| Error::invalid("selected stream not in source"))?;
             pl.input_params = info.params.clone();
             pl.input_time_base = info.time_base;
+            pl.plan_surfaces(&sink_surfaces);
         }
         // Auto-insert pixel-format conversion stages now that we know
         // the source stream's pixel format.
@@ -1375,6 +1403,16 @@ impl<'a> Executor<'a> {
             .containers
             .container_for_extension(ext)
             .map(str::to_owned)
+    }
+
+    /// The surface kinds output `name`'s sink takes: what an installed
+    /// sink override answers, nothing for the built-in sinks (a file or
+    /// `@null` has no use for a decoder buffer).
+    fn sink_surfaces(&self, name: &str) -> Vec<SurfaceKind> {
+        self.sink_overrides
+            .get(name)
+            .map(|s| s.accepted_surfaces())
+            .unwrap_or_default()
     }
 
     pub(crate) fn open_sink(
@@ -1494,6 +1532,11 @@ pub(crate) struct TrackRuntime {
     /// Without an encoder: the parameters the raw-frame sink is told
     /// about, so it hears of each change once.
     pub(crate) sink_feed: SinkFeed,
+    /// The surface kinds this output's sink takes
+    /// ([`JobSink::accepted_surfaces`]); empty for a sink that did not
+    /// ask. A surface of any other kind is read back before the sink
+    /// sees it.
+    pub(crate) sink_surfaces: Vec<SurfaceKind>,
     pub(crate) encoder_time_base: Option<TimeBase>,
     /// Additional output-stream descriptors synthesised for multi-port
     /// filters on this track (e.g. spectrogram's video-port).
@@ -1663,6 +1706,7 @@ impl TrackRuntime {
             encoder: None,
             encoder_feed: None,
             sink_feed: SinkFeed::new(CodecParameters::audio(CodecId::new(""))),
+            sink_surfaces: Vec::new(),
             encoder_time_base: None,
             extra_output_streams: Vec::new(),
             extra_output_port_counts: Vec::new(),
@@ -1687,6 +1731,29 @@ impl TrackRuntime {
             self.copy,
             self.stages.clone(),
         )
+    }
+
+    /// Decide what this track's decoder is told about surfaces, once
+    /// the source stream's parameters are in `input_params` and before
+    /// any decoder is built from them. `sink_kinds` is what the
+    /// output's sink takes.
+    ///
+    /// The decoder is asked for surfaces only when its frames go
+    /// straight to that sink: a video track whose whole stage list is
+    /// the decode. With a filter, a conversion or an encoder behind it
+    /// every picture would be read back at once, so the decoder is
+    /// built without the request (whatever the source's parameters
+    /// said) and returns memory frames itself.
+    pub(crate) fn plan_surfaces(&mut self, sink_kinds: &[SurfaceKind]) {
+        self.sink_surfaces = sink_kinds.to_vec();
+        let direct = !self.copy
+            && self.input_params.media_type == MediaType::Video
+            && matches!(self.stages[..], [StageSpec::Decode]);
+        if direct {
+            self.input_params.accepted_surfaces = sink_kinds.to_vec();
+        } else if !self.input_params.accepted_surfaces.is_empty() {
+            self.input_params.accepted_surfaces.clear();
+        }
     }
 
     pub(crate) fn instantiate(
@@ -2107,7 +2174,7 @@ impl TrackRuntime {
     /// an actual change through [`JobSink::stream_params`].
     fn deliver(
         &mut self,
-        frame: Frame,
+        mut frame: Frame,
         track_index: u32,
         sink: &mut dyn JobSink,
         stats: &mut ExecutorStats,
@@ -2115,6 +2182,9 @@ impl TrackRuntime {
         let sinkf = attribute(FailureStage::Sink, Some(track_index));
         let encf = attribute(FailureStage::Encode, Some(track_index));
         if let Some(enc) = &mut self.encoder {
+            // An encoder needs the bytes of the picture.
+            surface_to_memory(&mut frame)
+                .map_err(attribute(FailureStage::Convert, Some(track_index)))?;
             let feed = self
                 .encoder_feed
                 .get_or_insert_with(|| EncoderFeed::new(self.input_params.clone(), &**enc));
@@ -2129,6 +2199,9 @@ impl TrackRuntime {
             }
             Ok(())
         } else {
+            // A surface reaches the sink only in a kind it asked for.
+            surface_for(&mut frame, &self.sink_surfaces)
+                .map_err(attribute(FailureStage::Convert, Some(track_index)))?;
             sink.write_frame_owned(self.kind, frame).map_err(&sinkf)?;
             stats.frames_written += 1;
             Ok(())
@@ -2297,9 +2370,11 @@ pub(crate) fn frame_stage_failure_kind(stage: &FrameStage) -> FailureStage {
 /// handed the event (see [`RuntimeFilter`]'s `follow`).
 pub(crate) fn run_frame_stage_emit(
     stage: &mut FrameStage,
-    frame: Frame,
+    mut frame: Frame,
     track: u32,
 ) -> Result<FilterEmissions> {
+    // Filters and conversions work on the bytes of a picture.
+    surface_to_memory(&mut frame)?;
     match stage {
         FrameStage::Filter(f) => match frame.stream_params() {
             Some(p) => {

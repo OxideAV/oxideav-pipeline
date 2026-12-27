@@ -46,5 +46,12 @@ criterion = "0.5"
 name = "graph"
 harness = false
 
+# Decode → sink throughput of the executor (serial and pipelined), on a
+# synthetic stream. Run with:
+#     cargo bench -p oxideav-pipeline --bench decode_sink
+[[bench]]
+name = "decode_sink"
+harness = false
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("fullrust"))'] }

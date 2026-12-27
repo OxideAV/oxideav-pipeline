@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Surface frames** (`oxideav-core`'s `Frame::Surface`: a decoded
+  picture left in the decoder's own buffer). Requires the `oxideav-core`
+  release that introduces them.
+  - `JobSink::accepted_surfaces()` — the surface kinds a sink takes;
+    default none. The executor asks a video track's decoder for them
+    (`CodecParameters::accepted_surfaces`) only when its frames go
+    straight to that sink, with no filter, conversion or encoder in
+    between. A sink that does not ask sees no change.
+  - `surface_to_memory` (module `surface`) — the one place a surface is
+    read back into a `VideoFrame`: in front of every filter, conversion
+    and encoder, and in front of a sink that did not list the surface's
+    kind.
+  - `ChannelCaps::surfaces` (default 4, `with_surfaces`) bounds the
+    surfaces of a track waiting between its decode stage and the sink
+    in the pipelined runner; `Progress::queue_surfaces` reports them.
+- `benches/decode_sink.rs` — throughput of the decode → sink path
+  (serial and pipelined, memory frames and surfaces). The path for
+  memory frames measures the same before and after this change
+  (16×16 pictures, serial: 174 ns per picture both ways, five
+  alternating runs each).
+
 ## [0.2.4](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.3...v0.2.4) - 2026-12-26
 
 ### Other

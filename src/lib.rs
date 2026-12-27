@@ -26,6 +26,7 @@ pub mod selection;
 pub mod sinks;
 pub mod staged;
 pub mod stream_fit;
+pub mod surface;
 pub mod validate;
 mod video_clock;
 
@@ -45,6 +46,7 @@ pub use selection::{
 pub use sinks::{FileSink, NullSink};
 pub use staged::{BarrierKind, ChannelCaps, Progress, SeekCmd};
 pub use stream_fit::{OutputKind, StreamSelection, select_streams};
+pub use surface::surface_to_memory;
 
 use params_watch::{DecodedStream, EncoderFeed};
 

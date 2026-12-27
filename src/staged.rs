@@ -41,7 +41,8 @@ use std::time::{Duration, Instant};
 use oxideav_core::Demuxer;
 use oxideav_core::{Decoder, Encoder};
 use oxideav_core::{
-    Error, Frame, FrameSource, MediaType, Packet, PacketSource, Result, StreamInfo, TimeBase,
+    Error, Frame, FrameSource, MediaType, Packet, PacketSource, Result, StreamInfo, SurfaceKind,
+    TimeBase,
 };
 
 use crate::executor::{
@@ -50,6 +51,7 @@ use crate::executor::{
 };
 use crate::failure::{FailureStage, StageFailure, StageResult, attribute};
 use crate::params_watch::{DecodedStream, EncoderFeed, SinkFeed};
+use crate::surface::{SurfaceGate, surface_for, surface_to_memory};
 
 /// Flow-barrier kind in `Msg::Barrier`. Broadcast by the demuxer
 /// stage when it receives a [`SeekCmd`] from the
@@ -281,6 +283,13 @@ pub struct Progress {
     /// matches the final
     /// [`crate::executor::ExecutorStats::packets_copied`] snapshot.
     pub packets_copied: u64,
+    /// Surface frames ([`Frame::Surface`]) currently in this output's
+    /// queues: let out by a decode stage and not yet handed to the
+    /// sink. Each one keeps a decoder buffer from being reused; the
+    /// count per track never exceeds [`ChannelCaps::surfaces`]. Always
+    /// `0` unless the sink asked for surfaces
+    /// ([`JobSink::accepted_surfaces`]). See [`crate::surface`].
+    pub queue_surfaces: u32,
 }
 
 /// Packet-channel depth. Small enough that a stalled consumer back-pressures
@@ -291,6 +300,12 @@ const PACKET_CAP: usize = 16;
 /// Frame-channel depth. Smaller than `PACKET_CAP` because decoded frames
 /// are much larger than compressed packets.
 const FRAME_CAP: usize = 8;
+
+/// Surfaces of one track allowed in the queues at a time. Below
+/// `FRAME_CAP`: a surface in a queue costs a decoder buffer, not just
+/// memory, and a few pictures are enough to keep the decode stage and
+/// the sink from waiting on each other.
+const SURFACE_CAP: usize = 4;
 
 /// Per-track channel-depth budget for the pipelined staged executor.
 ///
@@ -330,12 +345,26 @@ pub struct ChannelCaps {
     /// Depth of the per-stage frame channels (decode → filter →
     /// pix-convert → encode). Default: 8.
     pub frames: usize,
+    /// How many [`Frame::Surface`] pictures of one track may sit in the
+    /// queues between its decode stage and the sink. Default: 4.
+    ///
+    /// Counted apart from `frames` because a queued surface pins one of
+    /// the decoder's own buffers (see [`crate::surface`]): the decode
+    /// stage waits for the sink to take one before it lets the next
+    /// out. Only tracks whose sink asked for surfaces
+    /// ([`JobSink::accepted_surfaces`]) are affected; `0` is promoted
+    /// to 1.
+    pub surfaces: usize,
 }
 
 impl ChannelCaps {
     /// Build a [`ChannelCaps`] from its fields.
     pub fn new(packets: usize, frames: usize) -> Self {
-        Self { packets, frames }
+        Self {
+            packets,
+            frames,
+            surfaces: SURFACE_CAP,
+        }
     }
 
     /// Set `packets`.
@@ -349,6 +378,12 @@ impl ChannelCaps {
         self.frames = v;
         self
     }
+
+    /// Set `surfaces`.
+    pub fn with_surfaces(mut self, v: usize) -> Self {
+        self.surfaces = v;
+        self
+    }
 }
 
 impl Default for ChannelCaps {
@@ -356,6 +391,7 @@ impl Default for ChannelCaps {
         Self {
             packets: PACKET_CAP,
             frames: FRAME_CAP,
+            surfaces: SURFACE_CAP,
         }
     }
 }
@@ -680,7 +716,13 @@ pub(crate) fn run_pipelined_inner(
     let progress_tx = control.progress_tx;
     let mut seek_rx = control.seek_rx;
     let interactive = seek_rx.is_some() && sink.interactive();
-    let (pkt_cap, frame_cap) = control.caps.unwrap_or_default().resolved();
+    let caps = control.caps.unwrap_or_default();
+    let (pkt_cap, frame_cap) = caps.resolved();
+    // One surface gate per track: how many surfaces its decode stage
+    // has let out that the sink has not taken yet.
+    let gates: Vec<Arc<SurfaceGate>> = (0..pipelines.len())
+        .map(|_| Arc::new(SurfaceGate::new(caps.surfaces)))
+        .collect();
     // Shared byte ceiling on the demuxer→worker packet queues. `0`
     // (default) is a no-op: `admit` / `release` short-circuit and the
     // demuxer never parks, so the count caps alone govern.
@@ -823,6 +865,18 @@ pub(crate) fn run_pipelined_inner(
             let abort_d = abort.clone();
             let counters_d = counters.clone();
             let budget_d = budget.clone();
+            // Surfaces leave the decode stage only on a track whose
+            // frames go straight to a sink that takes their kind;
+            // everything else is read back right there, on the decode
+            // thread.
+            let surfaces = SurfaceOut {
+                pass: if pl.frame_stages.is_empty() && pl.encoder.is_none() {
+                    pl.sink_surfaces.clone()
+                } else {
+                    Vec::new()
+                },
+                gate: gates[track_idx].clone(),
+            };
             let name = format!("decode-{track_idx}");
             handles.push(spawn_stage(
                 abort_d,
@@ -831,7 +885,7 @@ pub(crate) fn run_pipelined_inner(
                 Some(track_idx as u32),
                 move |abort| {
                     run_decode_stage(
-                        decoder, decoded, pkt_rx, frame0_tx, abort, counters_d, budget_d,
+                        decoder, decoded, pkt_rx, frame0_tx, abort, counters_d, budget_d, surfaces,
                     )
                 },
             ));
@@ -841,6 +895,7 @@ pub(crate) fn run_pipelined_inner(
         let encoder = pl.encoder.take();
         let encoder_feed = pl.encoder_feed.take();
         let sink_feed = pl.sink_feed.clone();
+        let sink_surfaces = std::mem::take(&mut pl.sink_surfaces);
         let encoder_input = pl.input_params.clone();
 
         // Count extras as we go: the first filter stage on this track
@@ -939,7 +994,15 @@ pub(crate) fn run_pipelined_inner(
                 FailureStage::Sink,
                 Some(track_idx as u32),
                 move |abort| {
-                    run_frame_fanout(sink_feed, upstream, out_tx, track_idx as u32, kind, abort)
+                    run_frame_fanout(
+                        sink_feed,
+                        sink_surfaces,
+                        upstream,
+                        out_tx,
+                        track_idx as u32,
+                        kind,
+                        abort,
+                    )
                 },
             ));
         }
@@ -1135,6 +1198,7 @@ pub(crate) fn run_pipelined_inner(
                         OutputPayload::Frame(f) => match f {
                             Frame::Audio(a) => a.pts,
                             Frame::Video(v) => v.pts,
+                            Frame::Surface(s) => s.pts,
                             _ => None,
                         },
                     };
@@ -1164,6 +1228,11 @@ pub(crate) fn run_pipelined_inner(
                             continue;
                         }
                         OutputPayload::Frame(f) => {
+                            // Out of the queues: from here the sink
+                            // owns the surface (and its buffer).
+                            if f.is_surface() {
+                                gates[i].release();
+                            }
                             if let Err(e) = sink.write_frame_owned(item.kind, f) {
                                 abort.record_failure(StageFailure::new(
                                     FailureStage::Sink,
@@ -1191,6 +1260,7 @@ pub(crate) fn run_pipelined_inner(
                             packets_read: read,
                             packets_encoded: encoded,
                             packets_copied: copied,
+                            queue_surfaces: surfaces_in_queues(&gates),
                         });
                     }
                 }
@@ -1338,6 +1408,7 @@ pub(crate) fn run_pipelined_inner(
             packets_read: read,
             packets_encoded: encoded,
             packets_copied: copied,
+            queue_surfaces: surfaces_in_queues(&gates),
         };
         for attempt in 0..100 {
             match tx.try_send(eof_evt) {
@@ -1823,6 +1894,7 @@ fn run_copy_stage(
 }
 
 /// Decoder stage: packets -> frames.
+#[allow(clippy::too_many_arguments)]
 fn run_decode_stage(
     mut decoder: Box<dyn Decoder>,
     mut decoded: Option<DecodedStream>,
@@ -1831,6 +1903,7 @@ fn run_decode_stage(
     abort: Arc<AbortState>,
     counters: Arc<PipelineCounters>,
     budget: Arc<QueueBudget>,
+    surfaces: SurfaceOut,
 ) -> Result<()> {
     // Stream frames through `tx` as they're produced rather than
     // collecting into a `Vec` first. Bounded `tx.send` provides natural
@@ -1888,7 +1961,14 @@ fn run_decode_stage(
                                 counters.frames_decoded.fetch_add(1, Ordering::SeqCst);
                                 produced_any = true;
                             }
-                            if !send_followed(&mut decoded, &*decoder, frame, &tx) {
+                            if !send_followed(
+                                &mut decoded,
+                                &*decoder,
+                                frame,
+                                &tx,
+                                &surfaces,
+                                &abort,
+                            )? {
                                 abort.abort.store(true, Ordering::SeqCst);
                                 break 'outer;
                             }
@@ -1955,7 +2035,14 @@ fn run_decode_stage(
                             if !frame.is_stream_params() {
                                 counters.frames_decoded.fetch_add(1, Ordering::SeqCst);
                             }
-                            if !send_followed(&mut decoded, &*decoder, frame, &tx) {
+                            if !send_followed(
+                                &mut decoded,
+                                &*decoder,
+                                frame,
+                                &tx,
+                                &surfaces,
+                                &abort,
+                            )? {
                                 break 'outer;
                             }
                         }
@@ -1979,22 +2066,63 @@ fn run_decode_stage(
     Ok(())
 }
 
+/// What a decode stage does with the surfaces its decoder returns.
+struct SurfaceOut {
+    /// Kinds that go on to the sink as they are (empty: none — every
+    /// surface is read back here).
+    pass: Vec<SurfaceKind>,
+    /// Bound on the surfaces let out and not yet taken by the sink.
+    gate: Arc<SurfaceGate>,
+}
+
+impl SurfaceOut {
+    /// Settle `frame` before it enters the queues: a surface of a kind
+    /// the sink takes waits for a slot (`Ok(false)` when the run was
+    /// aborted meanwhile), any other is read back into memory. One
+    /// discriminant test for every frame that is not a surface.
+    fn settle(&self, frame: &mut Frame, abort: &AbortState) -> Result<bool> {
+        if !frame.is_surface() {
+            return Ok(true);
+        }
+        if surface_for(frame, &self.pass)? {
+            return Ok(true);
+        }
+        Ok(self.gate.admit(|| abort.is_aborted()))
+    }
+}
+
+/// Surfaces in the queues of every track of the output.
+fn surfaces_in_queues(gates: &[Arc<SurfaceGate>]) -> u32 {
+    gates.iter().map(|g| g.held() as u32).sum()
+}
+
 /// Fold one frame the decoder returned into the stream parameters and
 /// send what goes downstream — the stream-parameters event first when
 /// the shape moved, then the media frame (see
-/// [`DecodedStream::follow`]). `false` when the receiver is gone.
+/// [`DecodedStream::follow`]). `Ok(false)` when the receiver is gone
+/// (or the run was aborted while a surface waited for its slot); an
+/// error when a surface could not be read back.
 fn send_followed(
     decoded: &mut Option<DecodedStream>,
     decoder: &dyn Decoder,
     frame: Frame,
     tx: &SyncSender<Msg<Frame>>,
-) -> bool {
+    surfaces: &SurfaceOut,
+    abort: &AbortState,
+) -> Result<bool> {
+    let send = |mut f: Frame| -> Result<bool> {
+        Ok(surfaces.settle(&mut f, abort)? && tx.send(Msg::Data(f)).is_ok())
+    };
     match decoded {
-        Some(d) => d
-            .follow(decoder, frame)
-            .into_iter()
-            .all(|f| tx.send(Msg::Data(f)).is_ok()),
-        None => tx.send(Msg::Data(frame)).is_ok(),
+        Some(d) => {
+            for f in d.follow(decoder, frame) {
+                if !send(f)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        None => send(frame),
     }
 }
 
@@ -2129,7 +2257,9 @@ fn run_encode_stage(
             break;
         }
         match rx.recv() {
-            Ok(Msg::Data(frame)) => {
+            Ok(Msg::Data(mut frame)) => {
+                // An encoder needs the bytes of the picture.
+                surface_to_memory(&mut frame)?;
                 // A stream-parameters event reaches the encoder only
                 // when its input shape really changes; one that
                 // re-configured into a new output description is
@@ -2182,6 +2312,7 @@ fn run_encode_stage(
 /// sink. Used when the output sink is something like the SDL2 player.
 fn run_frame_fanout(
     mut feed: SinkFeed,
+    sink_surfaces: Vec<SurfaceKind>,
     rx: Receiver<Msg<Frame>>,
     out_tx: SyncSender<Msg<OutputItem>>,
     track_index: u32,
@@ -2197,13 +2328,17 @@ fn run_frame_fanout(
                 // A stream-parameters event goes on (to the sink's
                 // `stream_params` hook) only when it changes what the
                 // sink was told.
-                let f = match f.stream_params() {
+                let mut f = match f.stream_params() {
                     Some(p) => match feed.update(p) {
                         Some(p) => Frame::StreamParams(Box::new(p.clone())),
                         None => continue,
                     },
                     None => f,
                 };
+                // A surface reaches the sink only in a kind it asked
+                // for (the decode stage already saw to its own; this
+                // covers frames from anywhere else).
+                surface_for(&mut f, &sink_surfaces)?;
                 if out_tx
                     .send(Msg::Data(OutputItem {
                         track_index,
@@ -2363,10 +2498,7 @@ mod tests {
         // until the consumer rendezvous-recv'd) and would serialise the
         // entire staged pipeline. `resolved()` clamps a request of 0 up
         // to 1 to give callers a meaningful "tightest legal" budget.
-        let caps = ChannelCaps {
-            packets: 0,
-            frames: 0,
-        };
+        let caps = ChannelCaps::new(0, 0);
         let (p, f) = caps.resolved();
         assert_eq!(p, 1, "packets=0 must be promoted to 1");
         assert_eq!(f, 1, "frames=0 must be promoted to 1");
@@ -2377,10 +2509,7 @@ mod tests {
         // Above the clamp threshold the request is honoured verbatim
         // — operators picking `(64, 32)` for high-throughput offline
         // transcodes must see exactly that depth.
-        let caps = ChannelCaps {
-            packets: 64,
-            frames: 32,
-        };
+        let caps = ChannelCaps::new(64, 32);
         let (p, f) = caps.resolved();
         assert_eq!(p, 64);
         assert_eq!(f, 32);
