@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.4...v0.2.5) - 2026-12-27
+
+### Other
+
+- Surface frames: only for a sink that asked, read back in one place, bounded in the queues
+
 ### Added
 
 - **Surface frames** (`oxideav-core`'s `Frame::Surface`: a decoded
