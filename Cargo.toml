@@ -20,7 +20,7 @@ tempfile = "3.20"
 # oxideav-core directly now; the former oxideav-codec / oxideav-container
 # shim crates are being archived. oxideav-source still hosts the
 # concrete file:// driver + BufferedSource helper.
-oxideav-core = "0.1"
+oxideav-core = "0.3"
 oxideav-source = ">=0.1.6, <0.3"
 oxideav-pixfmt = "0.1"
 serde = { version = "1", features = ["derive"] }
