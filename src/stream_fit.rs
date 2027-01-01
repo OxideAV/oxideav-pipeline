@@ -167,6 +167,27 @@ fn encoder_media_type(codecs: &CodecRegistry, codec: &str) -> Option<MediaType> 
 const VIDEO_PROBES: &[&str] = &["rawvideo", "h264", "vp9", "av1", "ffv1", "mjpeg", "png"];
 const AUDIO_PROBES: &[&str] = &["pcm_s16le", "flac", "opus", "vorbis", "aac", "mp3"];
 
+// Subtitle containers often accept exactly one codec. Try the registered
+// subtitle encoders so third-party formats work without a table of names.
+fn any_probe(
+    codecs: &CodecRegistry,
+    kind: MediaType,
+    mut accepts: impl FnMut(&str) -> bool,
+) -> bool {
+    match kind {
+        MediaType::Video => VIDEO_PROBES.iter().copied().any(accepts),
+        MediaType::Audio => AUDIO_PROBES.iter().copied().any(accepts),
+        MediaType::Subtitle => codecs.encoder_ids().any(|id| {
+            codecs
+                .implementations(id)
+                .iter()
+                .any(|i| i.make_encoder.is_some() && i.caps.media_type == MediaType::Subtitle)
+                && accepts(id.as_str())
+        }),
+        _ => false,
+    }
+}
+
 /// A stream of `codec` shaped like `like`. When `codec` has an
 /// encoder, its output parameters are used (muxers often need the
 /// configuration record an encoder publishes, e.g. FLAC's STREAMINFO).
@@ -184,6 +205,7 @@ fn representative(
             p.sample_format = Some(SampleFormat::S16);
             p
         }
+        MediaType::Subtitle => CodecParameters::subtitle(CodecId::new(codec)),
         _ => {
             let mut p = CodecParameters::video(CodecId::new(codec));
             p.width = Some(like.params.width.unwrap_or(64));
@@ -235,14 +257,9 @@ fn muxer_accepts_kind(
     if opens(containers, name, &renumbered([s.clone()])) {
         return true;
     }
-    let probes: &[&str] = match kind {
-        MediaType::Video => VIDEO_PROBES,
-        MediaType::Audio => AUDIO_PROBES,
-        _ => &[],
-    };
-    probes
-        .iter()
-        .any(|c| opens(containers, name, &[representative(codecs, kind, c, s)]))
+    any_probe(codecs, kind, |c| {
+        opens(containers, name, &[representative(codecs, kind, c, s)])
+    })
 }
 
 fn muxer_accepts_all(
@@ -259,12 +276,7 @@ fn muxer_accepts_all(
         return true;
     }
     let kind = of_kind[0].params.media_type;
-    let probes: &[&str] = match kind {
-        MediaType::Video => VIDEO_PROBES,
-        MediaType::Audio => AUDIO_PROBES,
-        _ => &[],
-    };
-    probes.iter().any(|c| {
+    any_probe(codecs, kind, |c| {
         opens(
             containers,
             name,
@@ -443,6 +455,55 @@ mod tests {
         );
         assert_eq!(sel.keep, vec![1]);
         assert_eq!(sel.dropped, vec![0, 2]);
+    }
+
+    #[test]
+    fn subtitle_probe_uses_registered_encoders_and_checks_capacity() {
+        use oxideav_core::{CodecCapabilities, CodecInfo};
+        let mut codecs = CodecRegistry::new();
+        let mut containers = containers();
+        containers.register_muxer("sub", |_, streams| {
+            if streams.iter().enumerate().all(|(index, s)| {
+                s.index == index as u32
+                    && s.params.media_type == MediaType::Subtitle
+                    && s.params.codec_id.as_str() == "custom-text"
+                    && s.params.width.is_none()
+            }) {
+                Ok(Box::new(NullMuxer))
+            } else {
+                Err(Error::unsupported("custom-text only"))
+            }
+        });
+        containers.register_muxer("one", |_, streams| match streams {
+            [one] if one.params.codec_id.as_str() == "custom-text" => Ok(Box::new(NullMuxer)),
+            _ => Err(Error::unsupported("one custom-text only")),
+        });
+        let cue = |index| StreamInfo {
+            index,
+            params: CodecParameters::subtitle(CodecId::new("webvtt")),
+            time_base: TimeBase::new(1, 1000),
+            duration: None,
+            start_time: None,
+        };
+        let streams = [
+            video(0, "h264", 64, 48),
+            cue(1),
+            audio(2, "aac", 2, 48000),
+            cue(3),
+        ];
+        let select = |codecs: &CodecRegistry, name| {
+            select_streams(&containers, codecs, OutputKind::Container(name), &streams)
+        };
+        assert!(select(&codecs, "sub").keep.is_empty());
+        codecs.register(
+            CodecInfo::new(CodecId::new("custom-text"))
+                .capabilities(CodecCapabilities::subtitle("text_sw").with_encode())
+                .encoder(|_| Err(Error::unsupported("stub"))),
+        );
+        assert_eq!(select(&codecs, "sub").keep, vec![1, 3]);
+        let selection = select(&codecs, "one");
+        assert_eq!(selection.keep, vec![1]);
+        assert_eq!(selection.dropped, vec![0, 2, 3]);
     }
 
     #[test]
