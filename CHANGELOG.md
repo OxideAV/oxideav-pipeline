@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.6...v0.2.7) - 2027-01-01
+
+### Fixed
+
+- bound queued frames for batch encoders and finish decoder startup
+- benchmark real signal layouts and drained codec output
+- consider subtitle encoders when selecting streams for a muxer
+
 ## [0.2.6](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.5...v0.2.6) - 2026-12-27
 
 ### Other
