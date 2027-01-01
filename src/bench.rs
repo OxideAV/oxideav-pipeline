@@ -15,11 +15,10 @@
 //! - **Decode side**: encode the signal once through the *first*
 //!   available encoder (so every decoder sees the same bitstream),
 //!   then feed those packets through each decoder-side impl. A slow
-//!   video encoder stops taking prep frames once the bench window
+//!   encoder stops taking prep frames once the bench window
 //!   (`bench_duration_secs`) has elapsed; the stream is flushed and
-//!   cycled from its first packet. If no
-//!   encoder is registered the decode bench is skipped with an
-//!   "encode-only path unavailable" note.
+//!   cycled from its first packet. If every encoder fails, the decode
+//!   row reports the last preparation error.
 //! - HW init failures (`VTCompressionSessionCreate` returning a
 //!   non-zero `OSStatus`, etc.) are caught and surfaced in the
 //!   `error` field instead of crashing the bench.
@@ -42,8 +41,9 @@
 use std::time::Instant;
 
 use oxideav_core::{
-    AudioFrame, CodecId, CodecParameters, CodecRegistry, ExecutionContext, Frame, MediaType,
-    Packet, PixelFormat, Rational, SampleFormat, VideoFrame, VideoPlane,
+    AudioFrame, CodecId, CodecImplementation, CodecParameters, CodecRegistry, Error,
+    ExecutionContext, Frame, MediaType, Packet, PixelFormat, Rational, SampleFormat, VideoFrame,
+    VideoPlane,
 };
 
 /// Tunables for a single bench run.
@@ -203,10 +203,19 @@ pub struct BenchResult {
     /// Frames per second measured on the bench loop. `None` when
     /// `error` is set.
     pub fps: Option<f64>,
-    /// Realtime ratio: `fps / nominal_fps`. Video uses `fps_num/fps_den`;
-    /// audio computes per-codec-frame-equivalent assuming ~1024 samples
-    /// per frame at `sample_rate`. `None` when `fps` is `None`.
+    /// Seconds of media per wall-clock second, using actual audio
+    /// sample counts and the decoder's output sample rate.
     pub realtime: Option<f64>,
+    /// Input frames accepted or output media frames decoded.
+    pub frames: u64,
+    /// Wall-clock duration, including the final drain.
+    pub elapsed_secs: Option<f64>,
+    /// Duration of the processed media.
+    pub media_secs: Option<f64>,
+    /// Actual coded width after any alignment fallback.
+    pub width: Option<u32>,
+    /// Actual coded height after any alignment fallback.
+    pub height: Option<u32>,
     /// Set when the impl couldn't be benched (init failure, format
     /// mismatch, no encoder available for the decode-side stream, etc).
     pub error: Option<String>,
@@ -311,75 +320,14 @@ pub fn run_bench_in<F: FnMut(BenchEvent)>(
     codec_id: &str,
     opts: &BenchOpts,
     budget: &ExecutionContext,
-    mut on_event: F,
+    on_event: F,
 ) -> Vec<BenchResult> {
-    let id = CodecId::new(codec_id);
-    let impls = reg.implementations(&id);
-    if impls.is_empty() {
-        return Vec::new();
-    }
-    let media_type = impls[0].caps.media_type;
-    on_event(BenchEvent::CodecStart {
-        codec_id,
-        media_type,
-        n_impls: impls.len(),
-    });
-    let mut results = Vec::new();
-
-    match media_type {
-        MediaType::Video => {
-            bench_video_codec(&id, impls, opts, budget, &mut results, &mut on_event)
-        }
-        MediaType::Audio => {
-            bench_audio_codec(&id, impls, opts, budget, &mut results, &mut on_event)
-        }
-        _ => {
-            // Subtitles / data — no time-domain throughput meaningful.
-            results.push(BenchResult {
-                codec_id: codec_id.to_owned(),
-                backend: String::new(),
-                side: BenchSide::Decode,
-                media_type,
-                hw: false,
-                priority: 0,
-                fps: None,
-                realtime: None,
-                error: Some(format!("bench unsupported for {media_type:?} codecs")),
-                device_index: None,
-                device_label: None,
-            });
-        }
-    }
-
-    on_event(BenchEvent::CodecDone { codec_id });
-    results
+    run_bench_filtered_in(reg, Some(codec_id), opts, budget, |_| true, on_event)
 }
 
-/// Bench every video + audio codec id registered.
+/// Bench every registered video and audio codec.
 pub fn run_bench_all(reg: &CodecRegistry, opts: &BenchOpts) -> Vec<BenchResult> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut ids: Vec<(MediaType, String)> = Vec::new();
-    for (id, im) in reg.all_implementations() {
-        let mt = im.caps.media_type;
-        if mt != MediaType::Video && mt != MediaType::Audio {
-            continue;
-        }
-        if seen.insert(id.as_str().to_owned()) {
-            ids.push((mt, id.as_str().to_owned()));
-        }
-    }
-    // Video first, then audio; alphabetical inside each group.
-    ids.sort_by(|a, b| match (a.0, b.0) {
-        (MediaType::Video, MediaType::Audio) => std::cmp::Ordering::Less,
-        (MediaType::Audio, MediaType::Video) => std::cmp::Ordering::Greater,
-        _ => a.1.cmp(&b.1),
-    });
-
-    let mut all = Vec::new();
-    for (_, id) in ids {
-        all.extend(run_bench(reg, &id, opts));
-    }
-    all
+    run_bench_all_with(reg, opts, |_| {})
 }
 
 /// Streaming variant of [`run_bench_all`].
@@ -396,29 +344,64 @@ pub fn run_bench_all_in<F: FnMut(BenchEvent)>(
     reg: &CodecRegistry,
     opts: &BenchOpts,
     budget: &ExecutionContext,
-    mut on_event: F,
+    on_event: F,
 ) -> Vec<BenchResult> {
-    let mut seen = std::collections::BTreeSet::new();
-    let mut ids: Vec<(MediaType, String)> = Vec::new();
-    for (id, im) in reg.all_implementations() {
-        let mt = im.caps.media_type;
-        if mt != MediaType::Video && mt != MediaType::Audio {
-            continue;
+    run_bench_filtered_in(reg, None, opts, budget, |_| true, on_event)
+}
+
+/// Bench the selected implementations of one codec, or all audio and video
+/// codecs for `None`. Excluded backends are never probed or used to prepare
+/// the decode stream. For software-only runs pass `|i| !i.caps.hardware_accelerated`.
+pub fn run_bench_filtered_in(
+    reg: &CodecRegistry,
+    codec_id: Option<&str>,
+    opts: &BenchOpts,
+    budget: &ExecutionContext,
+    include: impl Fn(&CodecImplementation) -> bool,
+    mut on_event: impl FnMut(BenchEvent),
+) -> Vec<BenchResult> {
+    let mut results = vec![];
+    let mut signal = Signal::default();
+    let mut run = |id: &CodecId| {
+        let impls: Vec<_> = reg
+            .implementations(id)
+            .iter()
+            .filter(|i| include(i))
+            .collect();
+        let Some(first) = impls.first() else { return };
+        let media_type = first.caps.media_type;
+        let codec_id = id.as_str();
+        on_event(BenchEvent::CodecStart {
+            codec_id,
+            media_type,
+            n_impls: impls.len(),
+        });
+        let mut bench = Bench {
+            id,
+            opts,
+            budget,
+            media_type,
+            signal: &mut signal,
+        };
+        bench.run(&impls, &mut results, &mut on_event);
+        on_event(BenchEvent::CodecDone { codec_id });
+    };
+    if let Some(codec_id) = codec_id {
+        run(&CodecId::new(codec_id));
+    } else {
+        // Video first, then audio, alphabetical within each group.
+        let mut ids = std::collections::BTreeSet::new();
+        for (id, imp) in reg.all_implementations() {
+            let media = imp.caps.media_type;
+            if matches!(media, MediaType::Video | MediaType::Audio) {
+                ids.insert((media == MediaType::Audio, id.as_str()));
+            }
         }
-        if seen.insert(id.as_str().to_owned()) {
-            ids.push((mt, id.as_str().to_owned()));
+        for (_, name) in ids {
+            run(&CodecId::new(name));
         }
     }
-    ids.sort_by(|a, b| match (a.0, b.0) {
-        (MediaType::Video, MediaType::Audio) => std::cmp::Ordering::Less,
-        (MediaType::Audio, MediaType::Video) => std::cmp::Ordering::Greater,
-        _ => a.1.cmp(&b.1),
-    });
-    let mut all = Vec::new();
-    for (_, id) in ids {
-        all.extend(run_bench_in(reg, &id, opts, budget, &mut on_event));
-    }
-    all
+    results
 }
 
 // --- per-device iteration ---
@@ -453,165 +436,420 @@ fn bench_devices_for(
         .collect()
 }
 
-// --- video ---
+// One source per run, shared across all compatible implementations and
+// codecs. Discard the previous size before allocating a different one.
+#[derive(Default)]
+struct Signal {
+    shape: Option<(MediaType, Option<u32>, Option<u32>)>,
+    frames: Vec<Frame>,
+}
 
-fn bench_video_codec<F: FnMut(BenchEvent)>(
-    id: &CodecId,
-    impls: &[oxideav_core::CodecImplementation],
-    opts: &BenchOpts,
-    budget: &ExecutionContext,
-    results: &mut Vec<BenchResult>,
-    on_event: &mut F,
-) {
-    on_event(BenchEvent::PrepStart {
-        codec_id: id.as_str(),
-    });
-    // The geometry the decode-side stream is coded at: the requested
-    // one, or its 16-aligned neighbour when only that one is accepted
-    // by the encoder synthesising the stream.
-    let aligned = aligned_opts(opts);
-    let base_opts = match &aligned {
-        Some(a) if prep_encoder_needs(impls, id, opts, a) => a,
-        _ => opts,
-    };
-    let params = video_params(id, base_opts);
-    let video_frames_owned: Vec<Frame> = video_frames(base_opts)
-        .into_iter()
-        .map(Frame::Video)
-        .collect();
-    let nominal = opts.fps_num as f64 / opts.fps_den as f64;
-    let mut prep_stream: Option<(Vec<Packet>, String)> = None;
-
-    // Self-encode prep stream for the decode bench, *before* the first
-    // event that mentions a packet count. Cache the result; if the
-    // user only asked for `Side::Encode` we never call this.
-    if opts.side != Side::Encode {
-        match self_encode_video(
-            impls,
-            &params,
-            &video_frames_owned,
-            budget,
-            opts.bench_duration_secs,
-        ) {
-            Ok((s, encoder_name)) => {
-                on_event(BenchEvent::PrepDone {
-                    codec_id: id.as_str(),
-                    encoder_used: Some(&encoder_name),
-                    prep_packets: s.len(),
-                });
-                prep_stream = Some((s, encoder_name));
+impl Signal {
+    fn get(
+        &mut self,
+        opts: &BenchOpts,
+        params: &CodecParameters,
+    ) -> oxideav_core::Result<&[Frame]> {
+        let key = (params.media_type, params.width, params.height);
+        if self.shape != Some(key) {
+            self.frames.clear();
+            self.shape = None;
+            if let (Some(w), Some(h)) = (params.width, params.height) {
+                video_frames(opts, w, h, &mut self.frames)?;
+            } else {
+                audio_frames(opts, &mut self.frames)?;
             }
-            Err(e) => {
-                let msg = format!("{e}");
-                on_event(BenchEvent::PrepFailed {
-                    codec_id: id.as_str(),
-                    reason: &msg,
-                });
-                results.push(BenchResult {
-                    codec_id: id.as_str().to_owned(),
-                    backend: String::new(),
-                    side: BenchSide::Decode,
-                    media_type: MediaType::Video,
-                    hw: false,
-                    priority: 0,
-                    fps: None,
-                    realtime: None,
-                    error: Some(format!("can't synth decode stream: {e}")),
-                    device_index: None,
-                    device_label: None,
-                });
-            }
+            self.shape = Some(key);
         }
-    } else {
-        on_event(BenchEvent::PrepDone {
-            codec_id: id.as_str(),
-            encoder_used: None,
-            prep_packets: 0,
-        });
+        Ok(&self.frames)
     }
+}
 
-    if opts.side != Side::Decode {
-        for imp in impls.iter().filter(|i| i.caps.encode) {
-            for (device_index, device_label) in bench_devices_for(imp) {
-                let mut p = params.clone();
-                p.device_index = device_index;
-                on_event(BenchEvent::BenchStart {
-                    codec_id: id.as_str(),
-                    backend: &imp.caps.implementation,
-                    side: BenchSide::Encode,
-                    hw: imp.caps.hardware_accelerated,
-                    priority: imp.caps.priority,
-                });
-                let mut r = time_encode(
-                    id,
-                    imp,
-                    &p,
-                    &video_frames_owned,
-                    budget,
-                    opts.bench_duration_secs,
-                    nominal,
-                );
-                // Refused at the stream geometry: retry at the
-                // other one (requested vs 16-aligned).
-                let other = match &aligned {
-                    Some(a) if std::ptr::eq(base_opts, opts) => Some(a),
-                    Some(_) => Some(opts),
-                    None => None,
-                };
-                if let (Some(alt), Some(err)) = (other, r.error.as_deref())
-                    && err.starts_with("init:")
-                {
-                    let mut alt_p = video_params(id, alt);
-                    alt_p.device_index = device_index;
-                    if (imp.make_encoder.unwrap())(&alt_p).is_ok() {
-                        let alt_frames: Vec<Frame> =
-                            video_frames(alt).into_iter().map(Frame::Video).collect();
-                        r = time_encode(
-                            id,
-                            imp,
-                            &alt_p,
-                            &alt_frames,
-                            budget,
-                            opts.bench_duration_secs,
-                            nominal,
-                        );
-                    }
+const AUDIO_SAMPLES: u32 = 1024;
+
+impl BenchOpts {
+    /// Check timing, signal dimensions and input buffer size arithmetic
+    /// before constructing a codec or synthesising frames.
+    pub fn validate(&self) -> oxideav_core::Result<()> {
+        if !self.bench_duration_secs.is_finite() || self.bench_duration_secs <= 0.0 {
+            return Err(Error::invalid("bench duration must be finite and positive"));
+        }
+        if self.prep_frames == 0 {
+            return Err(Error::invalid("bench needs at least one prep frame"));
+        }
+        if self.sample_rate == 0 || self.channels == 0 {
+            return Err(Error::invalid(
+                "bench sample rate and channels must be positive",
+            ));
+        }
+        if self.fps_num <= 0 || self.fps_den <= 0 {
+            return Err(Error::invalid("bench frame rate must be positive"));
+        }
+        if self.width == 0 || self.height == 0 {
+            return Err(Error::invalid("bench width and height must be positive"));
+        }
+        let max_frame = isize::MAX as usize / self.prep_frames as usize;
+        let audio_bytes =
+            AUDIO_SAMPLES as usize * self.sample_format.bytes_per_sample() * self.channels as usize;
+        if audio_bytes > max_frame
+            || self
+                .pix_fmt
+                .frame_size_bytes(self.width, self.height)
+                .is_none_or(|n| n > max_frame)
+        {
+            return Err(Error::invalid("bench input size overflow"));
+        }
+        Ok(())
+    }
+}
+
+struct Bench<'a> {
+    id: &'a CodecId,
+    media_type: MediaType,
+    opts: &'a BenchOpts,
+    budget: &'a ExecutionContext,
+    signal: &'a mut Signal,
+}
+
+struct Stream {
+    params: CodecParameters,
+    packets: Vec<Packet>,
+}
+
+impl Bench<'_> {
+    fn run(
+        &mut self,
+        impls: &[&CodecImplementation],
+        results: &mut Vec<BenchResult>,
+        event: &mut impl FnMut(BenchEvent),
+    ) {
+        let codec_id = self.id.as_str();
+        let mt = self.media_type;
+        event(BenchEvent::PrepStart { codec_id });
+        let want_encode = self.opts.side != Side::Decode;
+        let want_decode = self.opts.side != Side::Encode;
+        let problem = if !matches!(mt, MediaType::Video | MediaType::Audio) {
+            Some(format!("bench unsupported for {mt:?} codecs"))
+        } else {
+            self.opts.validate().err().map(|e| e.to_string())
+        };
+        if let Some(reason) = problem {
+            event(BenchEvent::PrepFailed {
+                codec_id,
+                reason: &reason,
+            });
+            let side = if want_encode {
+                BenchSide::Encode
+            } else {
+                BenchSide::Decode
+            };
+            results.push(self.prep_error(side, reason));
+            return;
+        }
+        let stream = if want_decode && impls.iter().any(|i| i.caps.decode) {
+            match self.prepare(impls) {
+                Ok((stream, name)) => {
+                    event(BenchEvent::PrepDone {
+                        codec_id,
+                        encoder_used: Some(&name),
+                        prep_packets: stream.packets.len(),
+                    });
+                    Some(stream)
                 }
-                r.device_index = device_index;
-                r.device_label = device_label;
-                on_event(BenchEvent::BenchDone { result: &r });
-                results.push(r);
+                Err(reason) => {
+                    event(BenchEvent::PrepFailed {
+                        codec_id,
+                        reason: &reason,
+                    });
+                    results.push(self.prep_error(
+                        BenchSide::Decode,
+                        format!("can't synth decode stream: {reason}"),
+                    ));
+                    None
+                }
+            }
+        } else {
+            event(BenchEvent::PrepDone {
+                codec_id,
+                encoder_used: None,
+                prep_packets: 0,
+            });
+            None
+        };
+        for side in [BenchSide::Encode, BenchSide::Decode] {
+            for &imp in impls {
+                if !match side {
+                    BenchSide::Encode => want_encode && imp.caps.encode,
+                    BenchSide::Decode => stream.is_some() && imp.caps.decode,
+                } {
+                    continue;
+                }
+                for (device_index, device_label) in bench_devices_for(imp) {
+                    event(BenchEvent::BenchStart {
+                        codec_id,
+                        backend: &imp.caps.implementation,
+                        side,
+                        hw: imp.caps.hardware_accelerated,
+                        priority: imp.caps.priority,
+                    });
+                    let timed = match side {
+                        BenchSide::Encode => self.encode(imp, device_index),
+                        BenchSide::Decode => {
+                            self.decode(imp, device_index, stream.as_ref().unwrap())
+                        }
+                    };
+                    let mut row = BenchResult {
+                        backend: imp.caps.implementation.clone(),
+                        hw: imp.caps.hardware_accelerated,
+                        priority: imp.caps.priority,
+                        device_index,
+                        device_label,
+                        ..self.row(side)
+                    };
+                    match timed {
+                        Ok(t) => t.report(&mut row),
+                        Err(e) => row.error = Some(e),
+                    }
+                    event(BenchEvent::BenchDone { result: &row });
+                    results.push(row);
+                }
             }
         }
     }
 
-    if let Some((stream, _)) = prep_stream {
-        for imp in impls.iter().filter(|i| i.caps.decode) {
-            for (device_index, device_label) in bench_devices_for(imp) {
-                let mut p = params.clone();
-                p.device_index = device_index;
-                on_event(BenchEvent::BenchStart {
-                    codec_id: id.as_str(),
-                    backend: &imp.caps.implementation,
-                    side: BenchSide::Decode,
-                    hw: imp.caps.hardware_accelerated,
-                    priority: imp.caps.priority,
-                });
-                let mut r = time_decode(
-                    id,
-                    imp,
-                    &p,
-                    &stream,
-                    budget,
-                    opts.bench_duration_secs,
-                    nominal,
-                );
-                r.device_index = device_index;
-                r.device_label = device_label;
-                on_event(BenchEvent::BenchDone { result: &r });
-                results.push(r);
+    fn row(&self, side: BenchSide) -> BenchResult {
+        BenchResult {
+            codec_id: self.id.as_str().to_owned(),
+            backend: String::new(),
+            side,
+            media_type: self.media_type,
+            hw: false,
+            priority: 0,
+            fps: None,
+            realtime: None,
+            frames: 0,
+            elapsed_secs: None,
+            media_secs: None,
+            width: None,
+            height: None,
+            error: None,
+            device_index: None,
+            device_label: None,
+        }
+    }
+
+    fn prep_error(&self, side: BenchSide, reason: String) -> BenchResult {
+        BenchResult {
+            error: Some(reason),
+            ..self.row(side)
+        }
+    }
+
+    // Try the requested dimensions first for *each* encoder. An aligned
+    // prep stream must not silently resize a different encoder's input.
+    fn open_encoder(
+        &self,
+        imp: &CodecImplementation,
+        device: Option<u32>,
+    ) -> Result<(Box<dyn oxideav_core::Encoder>, CodecParameters), String> {
+        let factory = imp.make_encoder.ok_or("no encoder factory")?;
+        let mut p = if self.media_type == MediaType::Video {
+            video_params(self.id, self.opts)
+        } else {
+            audio_params(self.id, self.opts)
+        };
+        p.device_index = device;
+        let mut enc = match factory(&p) {
+            Ok(enc) => enc,
+            Err(e) => {
+                let Some(alt) = aligned_opts(self.opts)
+                    .filter(|a| self.media_type == MediaType::Video && a.validate().is_ok())
+                else {
+                    return Err(format!("init: {e}"));
+                };
+                p.width = Some(alt.width);
+                p.height = Some(alt.height);
+                factory(&p).map_err(|_| format!("init: {e}"))?
+            }
+        };
+        enc.set_execution_context(self.budget);
+        Ok((enc, p))
+    }
+
+    fn prepare(&mut self, impls: &[&CodecImplementation]) -> Result<(Stream, String), String> {
+        let mut reason = format!("decode bench needs at least one encoder for {}", self.id);
+        for &imp in impls.iter().filter(|i| i.caps.encode) {
+            let result = self.open_encoder(imp, None).and_then(|(mut enc, params)| {
+                let frames = self
+                    .signal
+                    .get(self.opts, &params)
+                    .map_err(|e| e.to_string())?;
+                let mut packets = vec![];
+                let start = Instant::now();
+                for f in frames {
+                    if !packets.is_empty()
+                        && start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs
+                    {
+                        break;
+                    }
+                    enc.send_frame(f).map_err(|e| format!("send_frame: {e}"))?;
+                    drain(|| enc.receive_packet(), |p| packets.push(p))?;
+                }
+                enc.flush().map_err(|e| format!("flush: {e}"))?;
+                drain(|| enc.receive_packet(), |p| packets.push(p))?;
+                if packets.is_empty() {
+                    return Err("encoder produced no packets".into());
+                }
+                // Codec configuration may only be available after the final drain.
+                let params = enc.output_params().clone();
+                Ok(Stream { packets, params })
+            });
+            match result {
+                Ok(stream) => return Ok((stream, imp.caps.implementation.clone())),
+                Err(e) => reason = format!("{}: {e}", imp.caps.implementation),
             }
         }
+        Err(reason)
+    }
+    fn encode(&mut self, imp: &CodecImplementation, device: Option<u32>) -> Result<Timing, String> {
+        let (mut enc, params) = self.open_encoder(imp, device)?;
+        let frames = self
+            .signal
+            .get(self.opts, &params)
+            .map_err(|e| e.to_string())?;
+        let mut count = 0u64;
+        let mut produced = false;
+        let start = Instant::now();
+        for f in frames.iter().cycle() {
+            enc.send_frame(f).map_err(|e| format!("send_frame: {e}"))?;
+            count += 1;
+            drain(|| enc.receive_packet(), |_| produced = true)?;
+            if start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs {
+                break;
+            }
+        }
+        enc.flush().map_err(|e| format!("flush: {e}"))?;
+        drain(|| enc.receive_packet(), |_| produced = true)?;
+        if !produced {
+            return Err("encoder produced no packets".into());
+        }
+        let frame_secs = match &frames[0] {
+            Frame::Audio(a) => a.samples as f64 / self.opts.sample_rate as f64,
+            _ => self.opts.fps_den as f64 / self.opts.fps_num as f64,
+        };
+        Timing::new(start, count, frame_secs * count as f64, &params)
+    }
+
+    fn decode(
+        &self,
+        imp: &CodecImplementation,
+        device: Option<u32>,
+        stream: &Stream,
+    ) -> Result<Timing, String> {
+        let mut params = stream.params.clone();
+        params.device_index = device;
+        let factory = imp.make_decoder.ok_or("no decoder factory")?;
+        let mut dec = factory(&params).map_err(|e| format!("init: {e}"))?;
+        dec.set_execution_context(self.budget);
+        let mut count = 0;
+        let mut media_secs = 0.0;
+        let mut rate = params.sample_rate.unwrap_or(self.opts.sample_rate);
+        let mut receive = |dec: &mut dyn oxideav_core::Decoder| -> Result<(), String> {
+            loop {
+                match dec.receive_frame() {
+                    Ok(Frame::StreamParams(p)) => {
+                        rate = p.sample_rate.unwrap_or(rate);
+                    }
+                    Ok(Frame::Audio(f)) => {
+                        // The decoder may establish its rate with the first frame.
+                        if count == 0 {
+                            rate = dec
+                                .output_params()
+                                .and_then(|p| p.sample_rate)
+                                .unwrap_or(rate);
+                        }
+                        if rate == 0 {
+                            return Err("decoder returned a zero sample rate".into());
+                        }
+                        count += 1;
+                        media_secs += f.samples as f64 / rate as f64;
+                    }
+                    Ok(_) => {
+                        count += 1;
+                        media_secs += self.opts.fps_den as f64 / self.opts.fps_num as f64;
+                    }
+                    Err(Error::NeedMore | Error::Eof) => return Ok(()),
+                    Err(e) => return Err(format!("recv: {e}")),
+                }
+            }
+        };
+        let start = Instant::now();
+        for packet in stream.packets.iter().cycle() {
+            dec.send_packet(packet)
+                .map_err(|e| format!("send_packet: {e}"))?;
+            receive(&mut *dec)?;
+            if start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs {
+                break;
+            }
+        }
+        dec.flush().map_err(|e| format!("flush: {e}"))?;
+        receive(&mut *dec)?;
+        Timing::new(start, count, media_secs, &params)
+    }
+}
+
+fn drain(
+    mut receive: impl FnMut() -> oxideav_core::Result<Packet>,
+    mut take: impl FnMut(Packet),
+) -> Result<(), String> {
+    loop {
+        match receive() {
+            Ok(p) => take(p),
+            Err(Error::NeedMore | Error::Eof) => return Ok(()),
+            Err(e) => return Err(format!("recv: {e}")),
+        }
+    }
+}
+
+struct Timing {
+    count: u64,
+    elapsed: f64,
+    media_secs: f64,
+    width: Option<u32>,
+    height: Option<u32>,
+}
+
+impl Timing {
+    fn new(
+        start: Instant,
+        count: u64,
+        media_secs: f64,
+        p: &CodecParameters,
+    ) -> Result<Self, String> {
+        let elapsed = start.elapsed().as_secs_f64();
+        if count == 0 || media_secs <= 0.0 {
+            return Err("decoder produced no media".into());
+        }
+        if elapsed <= 0.0 {
+            return Err("bench interval below clock resolution".into());
+        }
+        Ok(Self {
+            count,
+            elapsed,
+            media_secs,
+            width: p.width,
+            height: p.height,
+        })
+    }
+
+    fn report(self, row: &mut BenchResult) {
+        row.fps = Some(self.count as f64 / self.elapsed);
+        row.realtime = Some(self.media_secs / self.elapsed);
+        row.frames = self.count;
+        row.elapsed_secs = Some(self.elapsed);
+        row.media_secs = Some(self.media_secs);
+        row.width = self.width;
+        row.height = self.height;
     }
 }
 
@@ -619,32 +857,14 @@ fn bench_video_codec<F: FnMut(BenchEvent)>(
 /// is aligned.
 fn aligned_opts(opts: &BenchOpts) -> Option<BenchOpts> {
     let (w, h) = (
-        opts.width.next_multiple_of(16),
-        opts.height.next_multiple_of(16),
+        opts.width.checked_next_multiple_of(16)?,
+        opts.height.checked_next_multiple_of(16)?,
     );
     (w != opts.width || h != opts.height).then(|| BenchOpts {
         width: w,
         height: h,
         ..opts.clone()
     })
-}
-
-/// Whether the encoder [`self_encode_video`] picks refuses `opts`'
-/// geometry but accepts `aligned`'s.
-fn prep_encoder_needs(
-    impls: &[oxideav_core::CodecImplementation],
-    id: &CodecId,
-    opts: &BenchOpts,
-    aligned: &BenchOpts,
-) -> bool {
-    let Some(factory) = impls
-        .iter()
-        .find(|i| i.caps.encode && i.make_encoder.is_some())
-        .and_then(|i| i.make_encoder)
-    else {
-        return false;
-    };
-    factory(&video_params(id, opts)).is_err() && factory(&video_params(id, aligned)).is_ok()
 }
 
 fn video_params(id: &CodecId, opts: &BenchOpts) -> CodecParameters {
@@ -657,215 +877,6 @@ fn video_params(id: &CodecId, opts: &BenchOpts) -> CodecParameters {
     p
 }
 
-fn video_frames(opts: &BenchOpts) -> Vec<VideoFrame> {
-    let w = opts.width as usize;
-    let h = opts.height as usize;
-    let cw = w / 2;
-    let ch = h / 2;
-    let mut out = Vec::with_capacity(opts.prep_frames as usize);
-    for t in 0..opts.prep_frames {
-        // Y plane: animated gradient — pixels move across rows each frame.
-        let mut y = vec![0u8; w * h];
-        for row in 0..h {
-            for col in 0..w {
-                y[row * w + col] = ((col + row + t as usize * 4) & 0xFF) as u8;
-            }
-        }
-        let mut u = vec![128u8; cw * ch];
-        let mut v = vec![128u8; cw * ch];
-        for row in 0..ch {
-            for col in 0..cw {
-                u[row * cw + col] = ((col + t as usize) & 0xFF) as u8;
-                v[row * cw + col] = ((row + t as usize) & 0xFF) as u8;
-            }
-        }
-        out.push(VideoFrame {
-            pts: Some(t as i64),
-            planes: vec![
-                VideoPlane { stride: w, data: y },
-                VideoPlane {
-                    stride: cw,
-                    data: u,
-                },
-                VideoPlane {
-                    stride: cw,
-                    data: v,
-                },
-            ],
-        });
-    }
-    out
-}
-
-fn self_encode_video(
-    impls: &[oxideav_core::CodecImplementation],
-    params: &CodecParameters,
-    frames: &[Frame],
-    budget: &ExecutionContext,
-    max_secs: f64,
-) -> Result<(Vec<Packet>, String), oxideav_core::Error> {
-    let imp = impls
-        .iter()
-        .find(|i| i.caps.encode && i.make_encoder.is_some())
-        .ok_or_else(|| {
-            oxideav_core::Error::CodecNotFound(format!(
-                "decode bench needs at least one encoder for {}",
-                params.codec_id
-            ))
-        })?;
-    let encoder_name = imp.caps.implementation.clone();
-    let mut enc = (imp.make_encoder.unwrap())(params)?;
-    enc.set_execution_context(budget);
-    let mut packets = Vec::new();
-    // A slow encoder (pure-Rust H.264 at 1080p codes a few pictures a
-    // second) would spend minutes on the full prep set: stop feeding
-    // once the bench window has elapsed. The decode loop cycles the
-    // stream from its first (key) packet, so a shorter stream is as
-    // valid, just less varied.
-    let started = Instant::now();
-    for f in frames {
-        if !packets.is_empty() && started.elapsed().as_secs_f64() >= max_secs {
-            break;
-        }
-        enc.send_frame(f)?;
-        loop {
-            match enc.receive_packet() {
-                Ok(p) => packets.push(p),
-                Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-    enc.flush()?;
-    loop {
-        match enc.receive_packet() {
-            Ok(p) => packets.push(p),
-            Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok((packets, encoder_name))
-}
-
-// --- audio ---
-
-fn bench_audio_codec<F: FnMut(BenchEvent)>(
-    id: &CodecId,
-    impls: &[oxideav_core::CodecImplementation],
-    opts: &BenchOpts,
-    budget: &ExecutionContext,
-    results: &mut Vec<BenchResult>,
-    on_event: &mut F,
-) {
-    let params = audio_params(id, opts);
-    on_event(BenchEvent::PrepStart {
-        codec_id: id.as_str(),
-    });
-    let frames = audio_frames(opts);
-
-    let nominal_fps =
-        opts.sample_rate as f64 / frames.first().map(|f| f.samples).unwrap_or(1024) as f64;
-    let audio_frames_owned: Vec<Frame> = frames.iter().cloned().map(Frame::Audio).collect();
-    let mut prep_stream: Option<(Vec<Packet>, String)> = None;
-
-    if opts.side != Side::Encode {
-        match self_encode_audio(impls, &params, &frames, budget) {
-            Ok((s, encoder_name)) => {
-                on_event(BenchEvent::PrepDone {
-                    codec_id: id.as_str(),
-                    encoder_used: Some(&encoder_name),
-                    prep_packets: s.len(),
-                });
-                prep_stream = Some((s, encoder_name));
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                on_event(BenchEvent::PrepFailed {
-                    codec_id: id.as_str(),
-                    reason: &msg,
-                });
-                results.push(BenchResult {
-                    codec_id: id.as_str().to_owned(),
-                    backend: String::new(),
-                    side: BenchSide::Decode,
-                    media_type: MediaType::Audio,
-                    hw: false,
-                    priority: 0,
-                    fps: None,
-                    realtime: None,
-                    error: Some(format!("can't synth decode stream: {e}")),
-                    device_index: None,
-                    device_label: None,
-                });
-            }
-        }
-    } else {
-        on_event(BenchEvent::PrepDone {
-            codec_id: id.as_str(),
-            encoder_used: None,
-            prep_packets: 0,
-        });
-    }
-
-    if opts.side != Side::Decode {
-        for imp in impls.iter().filter(|i| i.caps.encode) {
-            for (device_index, device_label) in bench_devices_for(imp) {
-                let mut p = params.clone();
-                p.device_index = device_index;
-                on_event(BenchEvent::BenchStart {
-                    codec_id: id.as_str(),
-                    backend: &imp.caps.implementation,
-                    side: BenchSide::Encode,
-                    hw: imp.caps.hardware_accelerated,
-                    priority: imp.caps.priority,
-                });
-                let mut r = time_encode(
-                    id,
-                    imp,
-                    &p,
-                    &audio_frames_owned,
-                    budget,
-                    opts.bench_duration_secs,
-                    nominal_fps,
-                );
-                r.device_index = device_index;
-                r.device_label = device_label;
-                on_event(BenchEvent::BenchDone { result: &r });
-                results.push(r);
-            }
-        }
-    }
-
-    if let Some((stream, _)) = prep_stream {
-        for imp in impls.iter().filter(|i| i.caps.decode) {
-            for (device_index, device_label) in bench_devices_for(imp) {
-                let mut p = params.clone();
-                p.device_index = device_index;
-                on_event(BenchEvent::BenchStart {
-                    codec_id: id.as_str(),
-                    backend: &imp.caps.implementation,
-                    side: BenchSide::Decode,
-                    hw: imp.caps.hardware_accelerated,
-                    priority: imp.caps.priority,
-                });
-                let mut r = time_decode(
-                    id,
-                    imp,
-                    &p,
-                    &stream,
-                    budget,
-                    opts.bench_duration_secs,
-                    nominal_fps,
-                );
-                r.device_index = device_index;
-                r.device_label = device_label;
-                on_event(BenchEvent::BenchDone { result: &r });
-                results.push(r);
-            }
-        }
-    }
-}
-
 fn audio_params(id: &CodecId, opts: &BenchOpts) -> CodecParameters {
     let mut p = CodecParameters::audio(id.clone());
     p.sample_rate = Some(opts.sample_rate);
@@ -875,256 +886,88 @@ fn audio_params(id: &CodecId, opts: &BenchOpts) -> CodecParameters {
     p
 }
 
-fn audio_frames(opts: &BenchOpts) -> Vec<AudioFrame> {
-    // 1024-sample frames (close to AAC's natural size) for `frames`
-    // total. Sine wave at 440 Hz, F32 interleaved.
-    const FRAME_SAMPLES: u32 = 1024;
-    let bytes_per_sample = match opts.sample_format {
-        SampleFormat::U8 => 1,
-        SampleFormat::S16 => 2,
-        SampleFormat::S32 | SampleFormat::F32 => 4,
-        SampleFormat::F64 => 8,
-        _ => 4,
-    };
-    let mut out = Vec::with_capacity(opts.prep_frames as usize);
-    let mut t: f32 = 0.0;
-    let dt = 1.0 / opts.sample_rate as f32;
-    for fr in 0..opts.prep_frames {
-        let mut buf =
-            vec![0u8; (FRAME_SAMPLES as usize) * (opts.channels as usize) * bytes_per_sample];
-        for s in 0..FRAME_SAMPLES as usize {
-            let v = (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25;
-            for ch in 0..opts.channels as usize {
-                let idx = (s * opts.channels as usize + ch) * bytes_per_sample;
-                match opts.sample_format {
-                    SampleFormat::F32 => {
-                        buf[idx..idx + 4].copy_from_slice(&v.to_le_bytes());
-                    }
-                    SampleFormat::S16 => {
-                        let i = (v * i16::MAX as f32) as i16;
-                        buf[idx..idx + 2].copy_from_slice(&i.to_le_bytes());
-                    }
-                    SampleFormat::S32 => {
-                        let i = (v * i32::MAX as f32) as i32;
-                        buf[idx..idx + 4].copy_from_slice(&i.to_le_bytes());
-                    }
-                    SampleFormat::U8 => {
-                        buf[idx] = ((v + 1.0) * 127.5) as u8;
-                    }
-                    _ => {}
-                }
-            }
-            t += dt;
-        }
-        out.push(AudioFrame {
-            samples: FRAME_SAMPLES,
-            pts: Some(fr as i64 * FRAME_SAMPLES as i64),
-            data: vec![buf],
-        });
-    }
-    out
-}
-
-fn self_encode_audio(
-    impls: &[oxideav_core::CodecImplementation],
-    params: &CodecParameters,
-    frames: &[AudioFrame],
-    budget: &ExecutionContext,
-) -> Result<(Vec<Packet>, String), oxideav_core::Error> {
-    let imp = impls
-        .iter()
-        .find(|i| i.caps.encode && i.make_encoder.is_some())
-        .ok_or_else(|| {
-            oxideav_core::Error::CodecNotFound(format!(
-                "decode bench needs at least one encoder for {}",
-                params.codec_id
-            ))
-        })?;
-    let encoder_name = imp.caps.implementation.clone();
-    let mut enc = (imp.make_encoder.unwrap())(params)?;
-    enc.set_execution_context(budget);
-    let mut packets = Vec::new();
-    for f in frames {
-        enc.send_frame(&Frame::Audio(f.clone()))?;
-        loop {
-            match enc.receive_packet() {
-                Ok(p) => packets.push(p),
-                Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
-                Err(e) => return Err(e),
+fn video_frames(
+    opts: &BenchOpts,
+    width: u32,
+    height: u32,
+    out: &mut Vec<Frame>,
+) -> oxideav_core::Result<()> {
+    use oxideav_pixfmt::{FrameInfo, convert};
+    let (w, h) = (width as usize, height as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let src = FrameInfo::new(PixelFormat::Yuv420P, width, height);
+    for t in 0..opts.prep_frames {
+        let mut y = vec![0u8; w * h];
+        for (i, row) in y.chunks_exact_mut(w).enumerate() {
+            let start = (i as u8).wrapping_add((t as u8).wrapping_mul(4));
+            for (col, sample) in row.iter_mut().enumerate() {
+                *sample = start.wrapping_add(col as u8);
             }
         }
-    }
-    enc.flush()?;
-    loop {
-        match enc.receive_packet() {
-            Ok(p) => packets.push(p),
-            Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
-            Err(e) => return Err(e),
+        let u: Vec<_> = (0..cw)
+            .map(|col| (col as u8).wrapping_add(t as u8))
+            .collect();
+        let mut v = vec![0; cw * ch];
+        for (i, row) in v.chunks_exact_mut(cw).enumerate() {
+            row.fill((i as u8).wrapping_add(t as u8));
         }
-    }
-    Ok((packets, encoder_name))
-}
-
-// --- timing ---
-
-fn time_encode(
-    id: &CodecId,
-    imp: &oxideav_core::CodecImplementation,
-    params: &CodecParameters,
-    prep: &[Frame],
-    budget: &ExecutionContext,
-    duration_secs: f64,
-    nominal_fps: f64,
-) -> BenchResult {
-    let factory = match imp.make_encoder {
-        Some(f) => f,
-        None => {
-            return error_result(id, imp, BenchSide::Encode, "no encoder factory".into());
-        }
-    };
-    let mut enc = match factory(params) {
-        Ok(e) => e,
-        Err(e) => return error_result(id, imp, BenchSide::Encode, format!("init: {e}")),
-    };
-    enc.set_execution_context(budget);
-    if prep.is_empty() {
-        return error_result(id, imp, BenchSide::Encode, "no prep frames".into());
-    }
-    let mut sent: u64 = 0;
-    let start = Instant::now();
-    while start.elapsed().as_secs_f64() < duration_secs {
-        let f = &prep[(sent as usize) % prep.len()];
-        if let Err(e) = enc.send_frame(f) {
-            return error_result(id, imp, BenchSide::Encode, format!("send_frame: {e}"));
-        }
-        sent += 1;
-        loop {
-            match enc.receive_packet() {
-                Ok(_) => {}
-                Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
-                Err(e) => return error_result(id, imp, BenchSide::Encode, format!("recv: {e}")),
-            }
-        }
-    }
-    let _ = enc.flush();
-    while enc.receive_packet().is_ok() {}
-    let elapsed = start.elapsed().as_secs_f64();
-    let fps = if elapsed > 0.0 {
-        sent as f64 / elapsed
-    } else {
-        0.0
-    };
-    BenchResult {
-        codec_id: id.as_str().to_owned(),
-        backend: imp.caps.implementation.clone(),
-        side: BenchSide::Encode,
-        media_type: imp.caps.media_type,
-        hw: imp.caps.hardware_accelerated,
-        priority: imp.caps.priority,
-        fps: Some(fps),
-        realtime: if nominal_fps > 0.0 {
-            Some(fps / nominal_fps)
+        let frame = VideoFrame {
+            pts: Some(t as i64),
+            planes: vec![
+                VideoPlane { stride: w, data: y },
+                VideoPlane {
+                    stride: cw,
+                    data: u.repeat(ch),
+                },
+                VideoPlane {
+                    stride: cw,
+                    data: v,
+                },
+            ],
+        };
+        let frame = if opts.pix_fmt == src.format {
+            frame
         } else {
-            None
-        },
-        error: None,
-        device_index: None,
-        device_label: None,
+            convert(&frame, src, opts.pix_fmt, &Default::default())?
+        };
+        out.push(Frame::Video(frame));
     }
+    Ok(())
 }
 
-fn time_decode(
-    id: &CodecId,
-    imp: &oxideav_core::CodecImplementation,
-    params: &CodecParameters,
-    stream: &[Packet],
-    budget: &ExecutionContext,
-    duration_secs: f64,
-    nominal_fps: f64,
-) -> BenchResult {
-    let factory = match imp.make_decoder {
-        Some(f) => f,
-        None => {
-            return error_result(id, imp, BenchSide::Decode, "no decoder factory".into());
-        }
-    };
-    let mut dec = match factory(params) {
-        Ok(d) => d,
-        Err(e) => return error_result(id, imp, BenchSide::Decode, format!("init: {e}")),
-    };
-    dec.set_execution_context(budget);
-    if stream.is_empty() {
-        return error_result(id, imp, BenchSide::Decode, "empty prep stream".into());
-    }
-    let mut frames_out: u64 = 0;
-    let mut sent: u64 = 0;
-    let start = Instant::now();
-    while start.elapsed().as_secs_f64() < duration_secs {
-        let p = &stream[(sent as usize) % stream.len()];
-        if let Err(e) = dec.send_packet(p) {
-            return error_result(id, imp, BenchSide::Decode, format!("send_packet: {e}"));
-        }
-        sent += 1;
-        loop {
-            match dec.receive_frame() {
-                // A stream-parameters event is not a decoded picture.
-                Ok(f) if f.is_stream_params() => {}
-                Ok(_) => frames_out += 1,
-                Err(oxideav_core::Error::NeedMore) | Err(oxideav_core::Error::Eof) => break,
-                Err(e) => return error_result(id, imp, BenchSide::Decode, format!("recv: {e}")),
+fn audio_frames(opts: &BenchOpts, out: &mut Vec<Frame>) -> oxideav_core::Result<()> {
+    use SampleFormat::*;
+    let fmt = opts.sample_format;
+    let step = std::f64::consts::TAU * 440.0 / opts.sample_rate as f64;
+    let channels = opts.channels as usize;
+    let planes = fmt.plane_count(opts.channels);
+    let stride = fmt.bytes_per_sample() * (channels / planes);
+    for index in 0..opts.prep_frames {
+        let pts = index as i64 * AUDIO_SAMPLES as i64;
+        let mut data = Vec::with_capacity(AUDIO_SAMPLES as usize * stride);
+        for s in 0..AUDIO_SAMPLES {
+            let v = (step * (pts + s as i64) as f64).sin() * 0.25;
+            let sample: &[u8] = match fmt {
+                U8 | U8P => &[((v * 127.0).round() + 128.0) as u8],
+                S8 => &[(v * i8::MAX as f64) as i8 as u8],
+                S16 | S16P => &((v * i16::MAX as f64) as i16).to_le_bytes(),
+                S24 => &((v * 8_388_607.0) as i32).to_le_bytes()[..3],
+                S32 | S32P => &((v * i32::MAX as f64) as i32).to_le_bytes(),
+                F32 | F32P => &(v as f32).to_le_bytes(),
+                F64 | F64P => &v.to_le_bytes(),
+                _ => return Err(Error::unsupported(format!("bench audio format {fmt:?}"))),
+            };
+            for _ in 0..channels / planes {
+                data.extend_from_slice(sample);
             }
         }
+        out.push(Frame::Audio(AudioFrame {
+            samples: AUDIO_SAMPLES,
+            pts: Some(pts),
+            data: vec![data; planes],
+        }));
     }
-    let _ = dec.flush();
-    while let Ok(f) = dec.receive_frame() {
-        if !f.is_stream_params() {
-            frames_out += 1;
-        }
-    }
-    let elapsed = start.elapsed().as_secs_f64();
-    let fps = if elapsed > 0.0 {
-        frames_out as f64 / elapsed
-    } else {
-        0.0
-    };
-    BenchResult {
-        codec_id: id.as_str().to_owned(),
-        backend: imp.caps.implementation.clone(),
-        side: BenchSide::Decode,
-        media_type: imp.caps.media_type,
-        hw: imp.caps.hardware_accelerated,
-        priority: imp.caps.priority,
-        fps: Some(fps),
-        realtime: if nominal_fps > 0.0 {
-            Some(fps / nominal_fps)
-        } else {
-            None
-        },
-        error: None,
-        device_index: None,
-        device_label: None,
-    }
-}
-
-fn error_result(
-    id: &CodecId,
-    imp: &oxideav_core::CodecImplementation,
-    side: BenchSide,
-    msg: String,
-) -> BenchResult {
-    BenchResult {
-        codec_id: id.as_str().to_owned(),
-        backend: imp.caps.implementation.clone(),
-        side,
-        media_type: imp.caps.media_type,
-        hw: imp.caps.hardware_accelerated,
-        priority: imp.caps.priority,
-        fps: None,
-        realtime: None,
-        error: Some(msg),
-        device_index: None,
-        device_label: None,
-    }
+    Ok(())
 }
 
 // --- system info ---
@@ -1208,6 +1051,9 @@ fn sysctl_string(name: &str) -> Option<String> {
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
+
+#[cfg(test)]
+mod tests;
 
 #[cfg(test)]
 mod device_iteration_tests {
@@ -1417,6 +1263,7 @@ mod geometry_and_budget_tests {
         assert_eq!(results.len(), 2, "{results:?}");
         for r in &results {
             assert!(r.error.is_none(), "{r:?}");
+            assert_eq!((r.width, r.height), (Some(48), Some(32)));
             assert!(r.fps.is_some_and(|f| f > 0.0), "{r:?}");
         }
         assert_eq!(ENC_THREADS.load(Ordering::SeqCst), 3);

@@ -258,6 +258,13 @@ authority: `with_threads(n)` > the job's `threads` key >
 
 ## Benchmarks
 
+For codec throughput use `bench::run_bench_in` with a `BenchOpts` signal
+and an explicit thread budget. `run_bench_filtered_in` can restrict both
+preparation and timing to software with `|i| !i.caps.hardware_accelerated`.
+A successful row reports the actual picture size, frame count, wall time
+including delayed output, and media duration. Audio duration follows sample
+counts and rate changes. A failed row carries an error and no throughput.
+
 `cargo bench -p oxideav-pipeline --bench graph` — criterion
 micro-benchmarks over the graph-resolution cold path (`Job::from_json`
 / `validate` / `to_dag` on wide, deep, and alias-chained synthetic
