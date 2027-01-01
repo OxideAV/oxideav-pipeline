@@ -11,7 +11,8 @@
 //!   wave for audio).
 //! - **Encode side**: feed the signal directly through each
 //!   encoder-side impl, measure wall-clock time, report
-//!   frames/second.
+//!   frames/second. If a full pass produces no media, flush immediately.
+//!   This bounds input queued by encoders that do all their work on flush.
 //! - **Decode side**: encode the signal once through the *first*
 //!   available encoder (so every decoder sees the same bitstream),
 //!   then feed those packets through each decoder-side impl. A slow
@@ -391,7 +392,13 @@ pub fn run_bench_filtered_in(
     } else {
         // Video first, then audio, alphabetical within each group.
         let mut ids = std::collections::BTreeSet::new();
+        let mut seen = std::collections::HashSet::new();
         for (id, imp) in reg.all_implementations() {
+            // Group by the first selected implementation, as the per-codec
+            // runner does. A conflicting backend must not schedule an id twice.
+            if !include(imp) || !seen.insert(id.as_str()) {
+                continue;
+            }
             let media = imp.caps.media_type;
             if matches!(media, MediaType::Video | MediaType::Audio) {
                 ids.insert((media == MediaType::Audio, id.as_str()));
@@ -697,7 +704,7 @@ impl Bench<'_> {
                 }
                 enc.flush().map_err(|e| format!("flush: {e}"))?;
                 drain(|| enc.receive_packet(), |p| packets.push(p))?;
-                if packets.is_empty() {
+                if packets.iter().all(Packet::is_header) {
                     return Err("encoder produced no packets".into());
                 }
                 // Codec configuration may only be available after the final drain.
@@ -723,13 +730,17 @@ impl Bench<'_> {
         for f in frames.iter().cycle() {
             enc.send_frame(f).map_err(|e| format!("send_frame: {e}"))?;
             count += 1;
-            drain(|| enc.receive_packet(), |_| produced = true)?;
-            if start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs {
+            drain(|| enc.receive_packet(), |p| produced |= !p.is_header())?;
+            // A batch encoder (e.g. Vorbis) can absorb minutes of PCM
+            // during a short timing window, then spend hours flushing it.
+            if (!produced && count >= frames.len() as u64)
+                || start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs
+            {
                 break;
             }
         }
         enc.flush().map_err(|e| format!("flush: {e}"))?;
-        drain(|| enc.receive_packet(), |_| produced = true)?;
+        drain(|| enc.receive_packet(), |p| produced |= !p.is_header())?;
         if !produced {
             return Err("encoder produced no packets".into());
         }
@@ -754,7 +765,7 @@ impl Bench<'_> {
         let mut count = 0;
         let mut media_secs = 0.0;
         let mut rate = params.sample_rate.unwrap_or(self.opts.sample_rate);
-        let mut receive = |dec: &mut dyn oxideav_core::Decoder| -> Result<(), String> {
+        let mut receive = |dec: &mut dyn oxideav_core::Decoder| -> Result<u64, String> {
             loop {
                 match dec.receive_frame() {
                     Ok(Frame::StreamParams(p)) => {
@@ -778,17 +789,21 @@ impl Bench<'_> {
                         count += 1;
                         media_secs += self.opts.fps_den as f64 / self.opts.fps_num as f64;
                     }
-                    Err(Error::NeedMore | Error::Eof) => return Ok(()),
+                    Err(Error::NeedMore | Error::Eof) => return Ok(count),
                     Err(e) => return Err(format!("recv: {e}")),
                 }
             }
         };
         let start = Instant::now();
-        for packet in stream.packets.iter().cycle() {
+        for (index, packet) in stream.packets.iter().cycle().enumerate() {
             dec.send_packet(packet)
                 .map_err(|e| format!("send_packet: {e}"))?;
-            receive(&mut *dec)?;
-            if start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs {
+            // Header setup can consume a short timing window. Give the
+            // decoder one pass to return media before enforcing the cutoff.
+            let decoded = receive(&mut *dec)?;
+            if (decoded != 0 || index + 1 >= stream.packets.len())
+                && start.elapsed().as_secs_f64() >= self.opts.bench_duration_secs
+            {
                 break;
             }
         }

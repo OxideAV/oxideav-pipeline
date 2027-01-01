@@ -239,6 +239,7 @@ fn output_params_drain_and_variable_sample_counts_determine_the_result() {
     );
     assert_eq!(rows.len(), 2);
     let enc = &rows[0];
+    assert!(enc.frames <= u64::from(opts().prep_frames));
     assert_eq!(
         enc.media_secs,
         Some(enc.frames as f64 * (1024.0 / 48_000.0))
