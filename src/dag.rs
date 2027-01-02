@@ -515,35 +515,19 @@ fn pick_alias_track<'a>(
         Some(MediaType::Subtitle) if !alias.subtitle.is_empty() => Some(&alias.subtitle),
         _ => None,
     };
-    let src = bucket
-        .or({
-            if !alias.all.is_empty() {
-                Some(&alias.all)
-            } else {
-                None
-            }
-        })
-        .or({
-            if !alias.audio.is_empty() {
-                Some(&alias.audio)
-            } else {
-                None
-            }
-        })
-        .or({
-            if !alias.video.is_empty() {
-                Some(&alias.video)
-            } else {
-                None
-            }
-        })
-        .or({
-            if !alias.subtitle.is_empty() {
-                Some(&alias.subtitle)
-            } else {
-                None
-            }
-        })?;
+    // A single `all` entry exposes every stream of one source. Forward
+    // the original selector through the alias. Its index is applied by
+    // the demuxer, where the number of streams is known.
+    if bucket.is_none()
+        && let [track] = alias.all.as_slice()
+    {
+        return Some(track);
+    }
+    let src = bucket.or_else(|| {
+        [&alias.all, &alias.audio, &alias.video, &alias.subtitle]
+            .into_iter()
+            .find(|tracks| !tracks.is_empty())
+    })?;
 
     // Respect selector.index when provided; otherwise take the first entry.
     match selector.index {
@@ -822,6 +806,46 @@ mod tests {
             },
             n => panic!("unexpected top node {n:?}"),
         }
+    }
+
+    #[test]
+    fn all_alias_preserves_nonzero_source_stream_selector() {
+        let j = Job::from_json(
+            r#"{
+            "@in": {"all":[{"from":"film.mkv"}]},
+            "@other": {"all":[{"from":"@in"}]},
+            "out.mka": {"audio":[{"from":"@other","stream_selector":{"type":"audio","index":2}}]}
+        }"#,
+        )
+        .unwrap();
+        j.validate().unwrap();
+        let d = j.to_dag().unwrap();
+        let DagNode::Mux { tracks, .. } = d.node(d.roots["out.mka"]) else {
+            panic!()
+        };
+        let DagNode::Select { upstream, selector } = d.node(tracks[0].upstream) else {
+            panic!()
+        };
+        assert_eq!(selector.kind, Some(MediaType::Audio));
+        assert_eq!(selector.index, Some(2));
+        assert!(matches!(d.node(*upstream),DagNode::Demuxer{source} if source=="film.mkv"));
+    }
+
+    #[test]
+    fn typed_alias_still_checks_its_declared_tracks() {
+        let j = Job::from_json(
+            r#"{
+            "@in": {"audio":[{"from":"film.mkv"}]},
+            "out.mka": {"audio":[{"from":"@in","stream_selector":{"type":"audio","index":1}}]}
+        }"#,
+        )
+        .unwrap();
+        assert!(
+            j.to_dag()
+                .unwrap_err()
+                .to_string()
+                .contains("matching track")
+        );
     }
 
     #[test]
