@@ -214,8 +214,11 @@ impl Encoder for StubEncoder {
 }
 
 fn make_encoder_a_out(p: &CodecParameters) -> Result<Box<dyn Encoder>> {
+    // Simulate an encoder that only reports format information.
+    let mut out_params = p.clone();
+    out_params.language = None;
     Ok(Box::new(StubEncoder {
-        out_params: p.clone(),
+        out_params,
         queue: std::collections::VecDeque::new(),
     }))
 }
@@ -472,6 +475,7 @@ fn dropping_every_stream_is_an_error() {
 #[test]
 fn reencode_trims_first_and_last_packets_without_touching_stream_copy() {
     let mut input = TwoStreamStubDemuxer::new(3);
+    input.streams[0].params.language = Some("ja-JP".into());
     for stream in &mut input.streams {
         stream.params.gapless = oxideav_core::GaplessInfo::new()
             .with_priming(805)
@@ -501,6 +505,7 @@ fn reencode_trims_first_and_last_packets_without_touching_stream_copy() {
     let mux = captured.lock().unwrap();
     assert_eq!(stats.packets_out, 5);
     assert!(mux.streams[0].params.gapless.is_unspecified());
+    assert_eq!(mux.streams[0].params.language.as_deref(), Some("ja-JP"));
     assert_eq!(
         mux.streams[1].params.gapless,
         input.streams[1].params.gapless

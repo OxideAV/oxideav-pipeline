@@ -2845,12 +2845,21 @@ pub(crate) fn extra_port_stream(port: &PortParams) -> (CodecParameters, TimeBase
 pub(crate) fn build_output_streams(pipelines: &mut [TrackRuntime]) -> Vec<StreamInfo> {
     let mut out = Vec::with_capacity(pipelines.len());
     for (i, pl) in pipelines.iter().enumerate() {
+        let mut params = pl.output_params().clone();
+        if params.language.is_none()
+            && pl
+                .encoder_feed
+                .as_ref()
+                .is_some_and(|feed| !feed.strip_metadata)
+        {
+            params.language.clone_from(&pl.input_params.language);
+        }
         out.push(StreamInfo {
             index: i as u32,
             time_base: pl.output_time_base(),
             duration: None,
             start_time: Some(0),
-            params: pl.output_params().clone(),
+            params,
         });
     }
     let mut next_idx = pipelines.len() as u32;

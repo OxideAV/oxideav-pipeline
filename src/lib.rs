@@ -885,7 +885,12 @@ fn transcode_routes(
                 // The muxer receives one stream table at open. This
                 // applies even when its container name is unspecified.
                 feed.fixed_audio_header = true;
-                let out_params = encoder.output_params().clone();
+                let mut out_params = encoder.output_params().clone();
+                // Encoders may build a fresh descriptor from the coded
+                // format alone. Keep the track label for the muxer.
+                if out_params.language.is_none() {
+                    out_params.language.clone_from(&in_stream.params.language);
+                }
                 let out_index = out_streams.len() as u32;
                 let out_time_base = match out_params.media_type {
                     MediaType::Audio => match out_params.sample_rate {
@@ -1034,17 +1039,14 @@ fn flush_stages(stages: &mut [executor::FrameStage], track: u32) -> Result<Vec<F
 /// encoder constructor sees a fully-populated descriptor.
 fn build_encoder_params(output_codec: &str, in_stream: &StreamInfo) -> Result<CodecParameters> {
     let codec_id: oxideav_core::CodecId = output_codec.into();
-    match in_stream.params.media_type {
+    let mut params = match in_stream.params.media_type {
         MediaType::Audio => {
             let mut p = CodecParameters::audio(codec_id);
             p.sample_rate = in_stream.params.sample_rate;
             p.channels = in_stream.params.channels;
             p.sample_format = in_stream.params.sample_format;
             p.channel_layout = in_stream.params.channel_layout;
-            // Preserve per-stream metadata such as a WAVEFORMATEXTENSIBLE
-            // speaker mask more specific than the named channel layout.
-            p.blobs.clone_from(&in_stream.params.blobs);
-            Ok(p)
+            p
         }
         MediaType::Video => {
             let mut p = CodecParameters::video(codec_id);
@@ -1052,14 +1054,23 @@ fn build_encoder_params(output_codec: &str, in_stream: &StreamInfo) -> Result<Co
             p.height = in_stream.params.height;
             p.pixel_format = in_stream.params.pixel_format;
             p.frame_rate = in_stream.params.frame_rate;
-            Ok(p)
+            // Format negotiation doesn't change the display dimensions.
+            p.geometry = in_stream.params.geometry;
+            p
         }
-        MediaType::Subtitle => Ok(CodecParameters::subtitle(codec_id)),
-        MediaType::Data | MediaType::Unknown => Err(Error::unsupported(format!(
-            "transcode_simple Reencode: cannot reencode {:?} stream {}",
-            in_stream.params.media_type, in_stream.index
-        ))),
-    }
+        MediaType::Subtitle => CodecParameters::subtitle(codec_id),
+        MediaType::Data | MediaType::Unknown => {
+            return Err(Error::unsupported(format!(
+                "transcode_simple Reencode: cannot reencode {:?} stream {}",
+                in_stream.params.media_type, in_stream.index
+            )));
+        }
+    };
+    // Forward stream metadata to encoders that support it, including
+    // WAVEFORMATEXTENSIBLE speaker masks and still-image profiles.
+    params.language.clone_from(&in_stream.params.language);
+    params.blobs.clone_from(&in_stream.params.blobs);
+    Ok(params)
 }
 
 enum TranscodeRoute {
@@ -1173,4 +1184,32 @@ pub fn transcode(
     _plans: &[StreamPlan],
 ) -> Result<()> {
     Err(Error::unsupported("use transcode_simple"))
+}
+
+#[cfg(test)]
+mod encoder_params_tests {
+    use super::*;
+    use oxideav_core::{BlobKind, MetadataBlob, Rational};
+
+    #[test]
+    fn image_metadata_survives_but_codec_configuration_does_not() {
+        let mut params = CodecParameters::video("png".into()).with_language("fra");
+        params.geometry = params.geometry.with_pixel_aspect(Rational::new(4, 3));
+        params.extradata = vec![1, 2, 3];
+        params
+            .blobs
+            .push(MetadataBlob::new(BlobKind::ICC, vec![42]));
+        let input = StreamInfo {
+            index: 5,
+            params,
+            time_base: TimeBase::SECONDS,
+            duration: Some(1),
+            start_time: None,
+        };
+        let enc = build_encoder_params("avif", &input).unwrap();
+        assert_eq!(enc.language, input.params.language);
+        assert_eq!(enc.blobs, input.params.blobs);
+        assert_eq!(enc.geometry, input.params.geometry);
+        assert!(enc.extradata.is_empty());
+    }
 }
