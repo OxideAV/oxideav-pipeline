@@ -2017,6 +2017,9 @@ fn run_decode_stage(
                 // barrier so the engine sees it.
                 if matches!(b, BarrierKind::SeekFlush { .. }) {
                     let _ = decoder.reset();
+                    if let Some(stream) = &mut decoded {
+                        stream.seek();
+                    }
                 }
                 if tx.send(Msg::Barrier(b)).is_err() {
                     break;
@@ -2115,7 +2118,7 @@ fn send_followed(
     };
     match decoded {
         Some(d) => {
-            for f in d.follow(decoder, frame) {
+            for f in d.follow(decoder, frame)? {
                 if !send(f)? {
                     return Ok(false);
                 }

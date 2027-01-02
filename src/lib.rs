@@ -11,6 +11,7 @@
 //!   either a single-threaded or stage-per-thread executor. Outputs
 //!   plug in via [`JobSink`].
 
+mod audio_trim;
 pub mod bench;
 pub mod budget;
 pub mod dag;
@@ -414,13 +415,13 @@ impl Pipeline {
                     // handle the format difference (e.g. resample).
                     let decoder =
                         selection::make_decoder_with(&self.codecs, src_params, &self.prefs)?;
-                    let mut decoded = DecodedStream::new(src_params.clone());
+                    let mut decoded = DecodedStream::new(src_params.clone(), time_base);
                     decoded.prime(&*decoder);
                     Ok(RouteMode::Decode { decoder, decoded })
                 } else {
                     let decoder =
                         selection::make_decoder_with(&self.codecs, src_params, &self.prefs)?;
-                    let mut decoded = DecodedStream::new(src_params.clone());
+                    let mut decoded = DecodedStream::new(src_params.clone(), time_base);
                     decoded.prime(&*decoder);
                     let encoder = selection::make_encoder_with(&self.codecs, target, &self.prefs)?;
                     let encoder = video_clock::with_input_clock(encoder, target, time_base);
@@ -446,7 +447,7 @@ fn drain_decoder_to_sink(
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
-                let followed = decoded.follow(decoder, frame);
+                let followed = decoded.follow(decoder, frame)?;
                 if let Some(ev) = &followed.event
                     && let Some(p) = ev.stream_params()
                 {
@@ -475,7 +476,7 @@ fn drain_transcode_to_sink(
     loop {
         match decoder.receive_frame() {
             Ok(frame) => {
-                let followed = decoded.follow(decoder, frame);
+                let followed = decoded.follow(decoder, frame)?;
                 if followed.has_media() {
                     stats.frames_decoded += 1;
                 }
@@ -839,7 +840,7 @@ fn transcode_routes(
                 decoder.set_execution_context(&stream_ctx);
                 // The decoder's report (cropped size, layout, sample
                 // format …) wins over the container's claim.
-                let mut decoded = DecodedStream::new(in_stream.params.clone());
+                let mut decoded = DecodedStream::new(in_stream.params.clone(), in_stream.time_base);
                 decoded.prime(&*decoder);
                 // A video stream whose layout neither the container
                 // nor the decoder states yet: pre-roll to the first
@@ -958,7 +959,7 @@ fn transcode_routes(
                         loop {
                             match decoder.receive_frame() {
                                 Ok(frame) => {
-                                    let followed = decoded.follow(&**decoder, frame);
+                                    let followed = decoded.follow(&**decoder, frame)?;
                                     if followed.has_media() {
                                         stats.frames_decoded += 1;
                                     }
@@ -1105,7 +1106,7 @@ fn process_packet(
             loop {
                 match decoder.receive_frame() {
                     Ok(frame) => {
-                        let followed = decoded.follow(&**decoder, frame);
+                        let followed = decoded.follow(&**decoder, frame)?;
                         if followed.has_media() {
                             stats.frames_decoded += 1;
                         }

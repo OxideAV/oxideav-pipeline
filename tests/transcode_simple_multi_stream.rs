@@ -468,3 +468,51 @@ fn dropping_every_stream_is_an_error() {
         "expected error message to mention dropped streams; got: {err}"
     );
 }
+
+#[test]
+fn reencode_trims_first_and_last_packets_without_touching_stream_copy() {
+    let mut input = TwoStreamStubDemuxer::new(3);
+    for stream in &mut input.streams {
+        stream.params.gapless = oxideav_core::GaplessInfo::new()
+            .with_priming(805)
+            .with_valid_samples(810)
+            .with_padding(785);
+    }
+    let captured = Arc::new(Mutex::new(CapturedMuxer::default()));
+    let out = captured.clone();
+    let stats = transcode_simple(
+        &mut input,
+        move |streams| {
+            *out.lock().unwrap() = CapturedMuxer::new(streams);
+            Ok(Box::new(CapturedMuxerHandle { inner: out.clone() }))
+        },
+        &build_codec_registry(),
+        |s| {
+            Ok(if s.index == 0 {
+                StreamPlan::Reencode {
+                    output_codec: A_OUT_CODEC_ID.into(),
+                }
+            } else {
+                StreamPlan::Copy
+            })
+        },
+    )
+    .unwrap();
+    let mux = captured.lock().unwrap();
+    assert_eq!(stats.packets_out, 5);
+    assert!(mux.streams[0].params.gapless.is_unspecified());
+    assert_eq!(
+        mux.streams[1].params.gapless,
+        input.streams[1].params.gapless
+    );
+    let reencoded: Vec<_> = mux
+        .packets
+        .iter()
+        .filter(|p| p.stream_index == 0)
+        .map(|p| (p.pts, p.duration, p.data.len()))
+        .collect();
+    assert_eq!(
+        reencoded,
+        [(Some(805), Some(795), 1590), (Some(1600), Some(15), 30)]
+    );
+}

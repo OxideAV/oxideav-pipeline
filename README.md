@@ -152,6 +152,15 @@ conversion stages, the encoder and the sink's `start()` are planned
 from what the decoder actually emits (cropped size, layout, sample
 format).
 
+### Audio trim
+
+Decode and transcode paths apply the stream's gapless priming and valid
+sample count before filters and resampling. A decoder that already
+removed priming can report zero. The pipeline clips partial frames,
+advances their timestamps and removes consumed trim metadata. Trailing
+padding alone requires a known valid length to trim during streaming.
+Stream copy preserves the original packets and trim metadata.
+
 ### Mid-stream changes: the `Frame::StreamParams` event
 
 A decoder whose output shape changes mid-stream says so two ways that

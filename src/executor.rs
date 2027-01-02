@@ -1851,9 +1851,11 @@ impl TrackRuntime {
                     // (cropped size, pixel layout, sample format …):
                     // its answer wins over the container's claim, and
                     // every stage below is planned from the merge.
-                    let mut decoded = DecodedStream::new(self.input_params.clone());
+                    let mut decoded =
+                        DecodedStream::new(self.input_params.clone(), self.input_time_base);
                     decoded.prime(&**decoder);
                     running.merge_output_params(&decoded.params);
+                    running.gapless = decoded.params.gapless;
                     self.input_params = decoded.params.clone();
                     self.decoded = Some(decoded);
                 }
@@ -2169,7 +2171,9 @@ impl TrackRuntime {
                         break;
                     }
                 };
-                let followed = self.follow_decoder(frame);
+                let followed = self
+                    .follow_decoder(frame)
+                    .map_err(attribute(FailureStage::Decode, Some(track_index)))?;
                 if followed.has_media() {
                     produced_any = true;
                     stats.frames_decoded += 1;
@@ -2187,18 +2191,18 @@ impl TrackRuntime {
     /// the decoder's generation moved) into the stream parameters, and
     /// return what goes down the stage chain — exactly one event per
     /// change (see [`crate::params_watch`] for what can follow one).
-    fn follow_decoder(&mut self, frame: Frame) -> Followed {
+    fn follow_decoder(&mut self, frame: Frame) -> Result<Followed> {
         let (Some(decoded), Some(decoder)) = (&mut self.decoded, &self.decoder) else {
-            return Followed {
+            return Ok(Followed {
                 event: None,
                 frame: Some(frame),
-            };
+            });
         };
-        let followed = decoded.follow(&**decoder, frame);
+        let followed = decoded.follow(&**decoder, frame)?;
         if followed.event.is_some() {
             self.input_params = decoded.params.clone();
         }
-        followed
+        Ok(followed)
     }
 
     fn pump_frame(
@@ -2306,7 +2310,9 @@ impl TrackRuntime {
                         break;
                     }
                 };
-                let followed = self.follow_decoder(frame);
+                let followed = self
+                    .follow_decoder(frame)
+                    .map_err(attribute(FailureStage::Decode, Some(track_index)))?;
                 if followed.has_media() {
                     stats.frames_decoded += 1;
                 }

@@ -143,6 +143,8 @@ impl IntoIterator for Followed {
 /// the decoder producing its frames.
 #[derive(Clone, Debug)]
 pub(crate) struct DecodedStream {
+    trim: crate::audio_trim::AudioTrim,
+    input_gapless: oxideav_core::GaplessInfo,
     /// The stream's parameters: the container's, with the decoder's
     /// answer merged over them.
     pub(crate) params: CodecParameters,
@@ -155,13 +157,27 @@ pub(crate) struct DecodedStream {
 }
 
 impl DecodedStream {
-    pub(crate) fn new(params: CodecParameters) -> Self {
+    pub(crate) fn new(params: CodecParameters, time_base: oxideav_core::TimeBase) -> Self {
         let planned = Shape::of(&params);
         Self {
-            params,
             watch: OutputParamsWatch::new(),
+            trim: crate::audio_trim::AudioTrim::new(time_base),
+            input_gapless: params.gapless,
+            params,
             planned,
             read: false,
+        }
+    }
+
+    // Keep the merged source record for the next decoder update.
+    // Neither an encoder nor a sink should apply the same trim again.
+    fn consume_gapless(&mut self) {
+        if self.params.media_type == MediaType::Audio {
+            self.input_gapless = self.params.gapless;
+            self.params.gapless.priming = None;
+            if self.params.gapless.valid_samples.take().is_some() {
+                self.params.gapless.padding = None;
+            }
         }
     }
 
@@ -169,9 +185,15 @@ impl DecodedStream {
     /// take the result as the planning baseline. Returns `true` when a
     /// field changed.
     pub(crate) fn prime(&mut self, decoder: &dyn Decoder) -> bool {
+        self.params.gapless = self.input_gapless;
         let changed = self.watch.prime(decoder, &mut self.params);
+        self.consume_gapless();
         self.planned = Shape::of(&self.params);
         changed
+    }
+
+    pub(crate) fn seek(&mut self) {
+        self.trim.seek();
     }
 
     /// Fold one frame `decoder` just returned into the stream and say
@@ -189,8 +211,9 @@ impl DecodedStream {
     /// (the description may still be refined up to there) an event is
     /// produced only when a planning field moved; a mid-stream change
     /// of anything the decoder describes always produces one.
-    pub(crate) fn follow(&mut self, decoder: &dyn Decoder, frame: Frame) -> Followed {
+    pub(crate) fn follow(&mut self, decoder: &dyn Decoder, frame: Frame) -> Result<Followed> {
         let is_event = frame.is_stream_params();
+        self.params.gapless = self.input_gapless;
         let changed = if is_event {
             let merged = self.watch.observe_frame(&frame, &mut self.params);
             // The decoder bumped its counter together with the event:
@@ -204,20 +227,31 @@ impl DecodedStream {
         if !is_event {
             self.read = true;
         }
-        let frame = (!is_event).then_some(frame);
+        // Apply the merged record only after reading the decoder's
+        // description. A decoder can report that it already discarded
+        // the priming samples specified by the container.
+        let mut frame = (!is_event).then_some(frame);
+        self.consume_gapless();
+        if let Some(Frame::Audio(audio)) = &mut frame
+            && !self
+                .trim
+                .keep(self.input_gapless, self.params.sample_rate, audio)?
+        {
+            frame = None;
+        }
         if !changed {
-            return Followed { event: None, frame };
+            return Ok(Followed { event: None, frame });
         }
         let new = Shape::of(&self.params);
         let moved = new != self.planned;
         self.planned = new;
         if !moved && first_read && !is_event {
-            return Followed { event: None, frame };
+            return Ok(Followed { event: None, frame });
         }
-        Followed {
+        Ok(Followed {
             event: Some(Frame::StreamParams(Box::new(self.params.clone()))),
             frame,
-        }
+        })
     }
 }
 
@@ -402,6 +436,42 @@ mod tests {
     }
 
     #[test]
+    fn decoder_can_consume_the_delay_while_the_pipeline_clips_the_tail() {
+        use oxideav_core::{AudioFrame, GaplessInfo, TimeBase};
+        let mut params = CodecParameters::audio(CodecId::new("x"));
+        params.sample_rate = Some(48000);
+        params.gapless = GaplessInfo::new()
+            .with_priming(5)
+            .with_valid_samples(6)
+            .with_padding(2);
+        let mut s = DecodedStream::new(params.clone(), TimeBase::from_rate(48000));
+        params.gapless = GaplessInfo::new().with_priming(0);
+        let dec = Dec {
+            id: params.codec_id.clone(),
+            params,
+            generation: 0,
+        };
+        s.prime(&dec);
+        let input = || {
+            Frame::Audio(AudioFrame {
+                samples: 4,
+                pts: None,
+                data: vec![vec![7; 8]],
+            })
+        };
+        for samples in [4, 2, 0] {
+            let observed = s.follow(&dec, input()).unwrap();
+            let len = match observed.frame {
+                Some(Frame::Audio(a)) => a.samples,
+                None => 0,
+                _ => unreachable!(),
+            };
+            assert_eq!(len, samples);
+            assert!(s.params.gapless.is_unspecified());
+        }
+    }
+
+    #[test]
     fn follow_reports_each_change_once_either_way() {
         let p4 = video(4, 4, Some(PixelFormat::Yuv420P));
         let p8 = video(8, 8, Some(PixelFormat::Yuv420P));
@@ -410,15 +480,18 @@ mod tests {
             params: p4.clone(),
             generation: 0,
         };
-        let mut s = DecodedStream::new(CodecParameters::video(CodecId::new("x")));
+        let mut s = DecodedStream::new(
+            CodecParameters::video(CodecId::new("x")),
+            oxideav_core::TimeBase::SECONDS,
+        );
         s.prime(&dec);
         // Constant shape: nothing but the frame.
-        let f = s.follow(&dec, picture());
+        let f = s.follow(&dec, picture()).unwrap();
         assert!(f.event.is_none() && f.has_media());
         // Generation-only change: one synthesised event, then quiet.
         dec.params = p8.clone();
         dec.generation = 1;
-        let f = s.follow(&dec, picture());
+        let f = s.follow(&dec, picture()).unwrap();
         assert_eq!(
             f.event
                 .as_ref()
@@ -426,14 +499,16 @@ mod tests {
                 .and_then(|p| p.width),
             Some(8)
         );
-        assert!(s.follow(&dec, picture()).event.is_none());
+        assert!(s.follow(&dec, picture()).unwrap().event.is_none());
         // Event + generation (an emitting decoder): the event is handed
         // on once, the frame after it reports nothing.
         dec.params = p4.clone();
         dec.generation = 2;
-        let f = s.follow(&dec, Frame::StreamParams(Box::new(p4.clone())));
+        let f = s
+            .follow(&dec, Frame::StreamParams(Box::new(p4.clone())))
+            .unwrap();
         assert!(f.event.is_some() && !f.has_media());
-        assert!(s.follow(&dec, picture()).event.is_none());
+        assert!(s.follow(&dec, picture()).unwrap().event.is_none());
         assert_eq!(s.params.width, Some(4));
     }
 }
