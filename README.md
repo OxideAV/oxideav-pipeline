@@ -35,6 +35,13 @@ frame-shape source (no seek surface on those traits) surfaces
 keeps flowing. Serial/pipelined stats parity is pinned by
 `tests/typed_source_staged.rs`.
 
+For a single-output job, `PreparedInput::open(&ctx, uri)?` lets the
+caller inspect `streams()` and container metadata before choosing tracks.
+Pass that value to `Executor::new(&job, &ctx).with_prepared_input(input)`
+to reuse the same reader for every track referencing the URI. The job
+must use the original URI verbatim. `PreparedInput::from_source` accepts
+a caller-supplied `SourceOutput`, including a buffered byte source.
+
 ## Graph validation
 
 `Job::validate` walks every output/alias spec and rejects, with the

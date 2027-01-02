@@ -164,3 +164,44 @@ fn a_seek_moves_the_stream_the_sink_named() {
     assert_eq!(time_base.rescale(landed_pts, TimeBase::SECONDS), 10);
     let _ = handle.stop();
 }
+
+#[test]
+fn prepared_input_feeds_two_tracks_without_a_registered_source() {
+    let mut ctx = oxideav_core::RuntimeContext::new();
+    ctx.containers.register_demuxer("two_tracks", open);
+    ctx.containers.register_extension("twotracks", "two_tracks");
+    ctx.codecs.register(
+        CodecInfo::new(CodecId::new("two_tracks"))
+            .capabilities(CodecCapabilities::audio("two_tracks").with_decode())
+            .decoder(|p| Ok(Box::new(Pass(p.codec_id.clone(), None)))),
+    );
+    let source =
+        oxideav_core::SourceOutput::Bytes(Box::new(std::io::Cursor::new(Vec::<u8>::new())));
+    let input =
+        oxideav_pipeline::PreparedInput::from_source(&ctx, "once.twotracks", source).unwrap();
+    assert_eq!(input.streams().len(), 2);
+    assert_eq!(input.demuxer().unwrap().format_name(), "two_tracks");
+    assert!(!input.is_frame_source());
+    assert!(oxideav_pipeline::PreparedInput::open(&ctx, input.uri()).is_err());
+    let job = Job::from_json(
+        r#"{
+        "@in":{"all":[{"from":"once.twotracks"}]},
+        "@display":{"audio":[
+            {"from":"@in","stream_selector":{"type":"audio","index":1}},
+            {"from":"@in","stream_selector":{"type":"audio","index":0}}
+        ]}
+    }"#,
+    )
+    .unwrap();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let (barrier, _) = mpsc::sync_channel(1);
+    let handle = Executor::new(&job, &ctx)
+        .with_prepared_input(input)
+        .with_sink_override("@display", Box::new(Sink(tx, barrier)))
+        .with_threads(2)
+        .spawn()
+        .unwrap();
+    let streams = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!([streams[1].time_base, streams[0].time_base], BASES);
+    handle.stop().unwrap();
+}

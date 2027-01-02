@@ -92,6 +92,92 @@ impl SourcePump {
     }
 }
 
+/// An opened input whose stream list can be inspected before building a
+/// single-output job. Move it into [`Executor::with_prepared_input`] to
+/// keep the same source position and any packets buffered during probing.
+pub struct PreparedInput {
+    uri: String,
+    pump: SourcePump,
+}
+
+impl PreparedInput {
+    /// Open and probe once, using the same registries as the executor.
+    pub fn open(ctx: &RuntimeContext, uri: &str) -> Result<Self> {
+        Self::from_source(ctx, uri, ctx.sources.open(uri)?)
+    }
+
+    /// Prepare an already opened source, for example a buffered reader.
+    /// The URI is used for format detection and must match the job input.
+    pub fn from_source(ctx: &RuntimeContext, uri: &str, source: SourceOutput) -> Result<Self> {
+        let pump = SourcePump::from_source(ctx, uri, source)?;
+        Ok(Self {
+            uri: uri.to_owned(),
+            pump,
+        })
+    }
+
+    /// Exact input identifier to use in the job.
+    pub fn uri(&self) -> &str {
+        &self.uri
+    }
+
+    /// Input streams before filtering, decoding or encoding.
+    pub fn streams(&self) -> &[StreamInfo] {
+        self.pump.streams()
+    }
+
+    /// Metadata and container details for byte inputs.
+    pub fn demuxer(&self) -> Option<&dyn Demuxer> {
+        match &self.pump {
+            SourcePump::Demuxer(d) => Some(d.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Whether this input already produces decoded frames.
+    pub fn is_frame_source(&self) -> bool {
+        matches!(self.pump, SourcePump::Frames { .. })
+    }
+}
+
+impl SourcePump {
+    fn from_source(ctx: &RuntimeContext, uri: &str, source: SourceOutput) -> Result<Self> {
+        match source {
+            SourceOutput::Bytes(bytes) => {
+                // The trait alias `BytesSource: Read + Seek + Send` and
+                // `ReadSeek: Read + Seek` differ only in the explicit
+                // `Send` bound; container open wants `Box<dyn ReadSeek>`.
+                // Re-box through a shim so the lifetimes line up without
+                // adding a `Send` bound to the existing demuxer trait.
+                let mut file: Box<dyn ReadSeek> = Box::new(bytes);
+                let ext = ext_from_uri(uri);
+                let format = ctx.containers.probe_input(&mut *file, ext.as_deref())?;
+                let dmx = ctx.containers.open_demuxer(&format, file, &ctx.codecs)?;
+                Ok(SourcePump::Demuxer(dmx))
+            }
+            SourceOutput::Packets(p) => Ok(SourcePump::Packets(p)),
+            SourceOutput::Frames(f) => {
+                let streams = vec![synth_stream_info(f.params())];
+                Ok(SourcePump::Frames { source: f, streams })
+            }
+            // Multi-title sources don't fit the single-stream
+            // pipeline shape — the CLI fans them out into N pipelines
+            // via `oxideav remux %s.<ext>`. A direct pipeline open
+            // here is a usage error.
+            SourceOutput::MultiTitle(_) => Err(Error::unsupported(format!(
+                "{uri}: this URI opens a multi-title source; use \
+                 `oxideav remux <uri> <pattern-with-%s>` to fan out \
+                 one output file per title"
+            ))),
+            // Any future source variant added behind `#[non_exhaustive]`
+            // lands here until the pipeline executor is extended.
+            _ => Err(Error::unsupported(format!(
+                "{uri}: source kind not yet supported by the pipeline executor"
+            ))),
+        }
+    }
+}
+
 /// Build a one-element `StreamInfo` list for a [`FrameSource`]. The
 /// selector logic in [`select_stream`] always picks index 0 for
 /// frame-shape sources.
@@ -265,6 +351,7 @@ pub struct Executor<'a> {
     job: &'a Job,
     ctx: &'a RuntimeContext,
     sink_overrides: HashMap<String, Box<dyn JobSink + Send>>,
+    prepared_inputs: HashMap<String, SourcePump>,
     /// Explicit thread budget from the caller. `None` = resolve from
     /// `job.threads` or autodetect. `Some(0)` is treated as auto as well.
     explicit_threads: Option<usize>,
@@ -313,6 +400,7 @@ impl<'a> Executor<'a> {
             job,
             ctx,
             sink_overrides: HashMap::new(),
+            prepared_inputs: HashMap::new(),
             explicit_threads: None,
             channel_caps: None,
             max_queue_bytes: 0,
@@ -321,6 +409,16 @@ impl<'a> Executor<'a> {
             render_source_factory: None,
             prefs: CodecPreferences::default(),
         }
+    }
+
+    /// Bind an opened input to its exact URI for a single-output job.
+    /// All tracks using that URI share one source. Rebinding a URI drops
+    /// its previous input. Other URIs use the normal registry lookup.
+    /// Unmatched bindings and multi-output jobs fail during preparation
+    /// because each output needs an independent reader.
+    pub fn with_prepared_input(mut self, input: PreparedInput) -> Self {
+        self.prepared_inputs.insert(input.uri, input.pump);
+        self
     }
 
     /// Resolve every decoder and encoder the job builds under `prefs`
@@ -1111,52 +1209,6 @@ impl<'a> Executor<'a> {
         ))
     }
 
-    /// Open a source URI into a [`SourcePump`]. Branches on the
-    /// [`SourceOutput`] returned by the source registry — bytes-shape
-    /// sources go through the historical container-probe + demuxer-open
-    /// dance; packet-shape and frame-shape sources are wrapped directly.
-    pub(crate) fn open_source(&self, uri: &str) -> Result<SourcePump> {
-        match self.ctx.sources.open(uri)? {
-            SourceOutput::Bytes(bytes) => {
-                // The trait alias `BytesSource: Read + Seek + Send` and
-                // `ReadSeek: Read + Seek` differ only in the explicit
-                // `Send` bound; container open wants `Box<dyn ReadSeek>`.
-                // Re-box through a shim so the lifetimes line up without
-                // adding a `Send` bound to the existing demuxer trait.
-                let mut file: Box<dyn ReadSeek> = Box::new(bytes);
-                let ext = ext_from_uri(uri);
-                let format = self
-                    .ctx
-                    .containers
-                    .probe_input(&mut *file, ext.as_deref())?;
-                let dmx = self
-                    .ctx
-                    .containers
-                    .open_demuxer(&format, file, &self.ctx.codecs)?;
-                Ok(SourcePump::Demuxer(dmx))
-            }
-            SourceOutput::Packets(p) => Ok(SourcePump::Packets(p)),
-            SourceOutput::Frames(f) => {
-                let streams = vec![synth_stream_info(f.params())];
-                Ok(SourcePump::Frames { source: f, streams })
-            }
-            // Multi-title sources don't fit the single-stream
-            // pipeline shape — the CLI fans them out into N pipelines
-            // via `oxideav remux %s.<ext>`. A direct pipeline open
-            // here is a usage error.
-            SourceOutput::MultiTitle(_) => Err(Error::unsupported(format!(
-                "{uri}: this URI opens a multi-title source; use \
-                 `oxideav remux <uri> <pattern-with-%s>` to fan out \
-                 one output file per title"
-            ))),
-            // Any future source variant added behind `#[non_exhaustive]`
-            // lands here until the pipeline executor is extended.
-            _ => Err(Error::unsupported(format!(
-                "{uri}: source kind not yet supported by the pipeline executor"
-            ))),
-        }
-    }
-
     /// Open every unique source URI referenced by a `Demuxer` node in
     /// `dag`, then rewrite the node to `PacketSource` / `FrameSource`
     /// when the registry hands back a non-bytes shape. Returns the
@@ -1167,7 +1219,7 @@ impl<'a> Executor<'a> {
     /// probe + demuxer-open already happened during this probe call,
     /// and the resulting `Box<dyn Demuxer>` is returned in the map.
     pub(crate) fn resolve_source_shapes(
-        &self,
+        &mut self,
         dag: &mut Dag,
     ) -> Result<HashMap<String, SourcePump>> {
         // Collect unique source URIs first to avoid double-opening when
@@ -1189,10 +1241,22 @@ impl<'a> Executor<'a> {
                 _ => {}
             }
         }
-        let mut opened: HashMap<String, SourcePump> = HashMap::new();
+        if !self.prepared_inputs.is_empty() {
+            if dag.roots.len() != 1 {
+                return Err(Error::invalid("prepared inputs need a single-output job"));
+            }
+            for uri in self.prepared_inputs.keys() {
+                if !uris.iter().any(|(_, name)| name == uri) {
+                    return Err(Error::invalid(format!(
+                        "prepared input {uri:?} does not match any job source"
+                    )));
+                }
+            }
+        }
+        let mut opened = std::mem::take(&mut self.prepared_inputs);
         for (node_idx, uri) in uris {
             if !opened.contains_key(&uri) {
-                let pump = self.open_source(&uri)?;
+                let pump = SourcePump::from_source(self.ctx, &uri, self.ctx.sources.open(&uri)?)?;
                 opened.insert(uri.clone(), pump);
             }
             // Rewrite the node based on what the source actually is.
@@ -3278,6 +3342,58 @@ mod tests {
     }
 
     #[test]
+    fn prepared_frames_reuse_the_source_and_reject_mismatched_jobs() {
+        let ctx = RuntimeContext::new();
+        let input = || {
+            PreparedInput::from_source(
+                &ctx,
+                "camera",
+                SourceOutput::Frames(Box::new(StubFrameSource::new())),
+            )
+            .unwrap()
+        };
+        let prepared = input();
+        assert!(prepared.is_frame_source());
+        assert_eq!(prepared.uri(), "camera");
+        assert!(prepared.demuxer().is_none());
+        assert_eq!(prepared.streams().len(), 1);
+        let job = Job::from_json(r#"{"out.mkv":{"video":[{"from":"camera"},{"from":"camera"}]}}"#)
+            .unwrap();
+        let mut dag = job.to_dag().unwrap();
+        let opened = Executor::new(&job, &ctx)
+            .with_prepared_input(prepared)
+            .resolve_source_shapes(&mut dag)
+            .unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(
+            dag.nodes()
+                .iter()
+                .filter(|n| matches!(n, DagNode::FrameSource { .. }))
+                .count(),
+            2
+        );
+        for (schema, expected) in [
+            (
+                r#"{"out.mkv":{"video":[{"from":"other"}]}}"#,
+                "does not match",
+            ),
+            (
+                r#"{"a.mkv":{"video":[{"from":"camera"}]},"b.mkv":{"video":[{"from":"camera"}]}}"#,
+                "single-output",
+            ),
+        ] {
+            let job = Job::from_json(schema).unwrap();
+            let mut dag = job.to_dag().unwrap();
+            let err = Executor::new(&job, &ctx)
+                .with_prepared_input(input())
+                .resolve_source_shapes(&mut dag)
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains(expected), "{err}");
+        }
+    }
+
+    #[test]
     fn render3d_without_factory_errors_with_pointer_to_install_api() {
         // No `with_render_source_factory` call → `resolve_source_shapes`
         // must report `Unsupported` and name the API the caller should
@@ -3286,7 +3402,7 @@ mod tests {
         // test is built by hand below.
         let job = Job::from_json(r#"{"out.wav": {"audio": [{"from": "in.wav"}]}}"#).unwrap();
         let ctx = RuntimeContext::new();
-        let executor = Executor::new(&job, &ctx);
+        let mut executor = Executor::new(&job, &ctx);
         let mut dag = dag_with_render3d("scene.gltf", "scanline");
         let err = match executor.resolve_source_shapes(&mut dag) {
             Ok(_) => panic!("resolve_source_shapes should fail with no factory"),
@@ -3338,7 +3454,7 @@ mod tests {
 
         let job = Job::from_json(r#"{"out.wav": {"audio": [{"from": "in.wav"}]}}"#).unwrap();
         let ctx = RuntimeContext::new();
-        let executor = Executor::new(&job, &ctx).with_render_source_factory(factory);
+        let mut executor = Executor::new(&job, &ctx).with_render_source_factory(factory);
         let mut dag = dag_with_render3d("scene.gltf", "scanline");
         let opened = executor
             .resolve_source_shapes(&mut dag)

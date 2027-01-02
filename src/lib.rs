@@ -32,7 +32,7 @@ mod video_clock;
 
 pub use budget::{budget_from_threads, stream_budget};
 pub use dag::{Dag, DagNode, NodeId};
-pub use executor::{Executor, ExecutorHandle, JobSink, RenderSourceFactory};
+pub use executor::{Executor, ExecutorHandle, JobSink, PreparedInput, RenderSourceFactory};
 pub use failure::{FailureStage, RunFailure};
 pub use oxideav_core::{FilterFactory, FilterRegistry};
 pub use schema::{
