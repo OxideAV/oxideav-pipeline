@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.9](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.8...v0.2.9) - 2027-01-02
+
+### Fixed
+
+- carry language and image metadata across re-encoding
+- honor gapless audio timing across decode, playback, seeks and transcoding
+
+### Other
+
+- skip inactive demux streams and forward copied packets without cloning payloads
+
 ## [0.2.8](https://github.com/OxideAV/oxideav-pipeline/compare/v0.2.7...v0.2.8) - 2027-01-02
 
 ### Added
