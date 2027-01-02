@@ -38,6 +38,8 @@ struct TwoStreamStubDemuxer {
     streams: Vec<StreamInfo>,
     /// `(stream_index, pts)` packets remaining to emit, interleaved.
     remaining: std::collections::VecDeque<(u32, i64)>,
+    active: Vec<u32>,
+    payloads: Vec<(u32, usize)>,
 }
 
 impl TwoStreamStubDemuxer {
@@ -78,6 +80,8 @@ impl TwoStreamStubDemuxer {
         Self {
             streams,
             remaining: q,
+            active: Vec::new(),
+            payloads: Vec::new(),
         }
     }
 }
@@ -96,6 +100,8 @@ impl Demuxer for TwoStreamStubDemuxer {
         } else {
             (B_SR, 1600u32) // 100 ms @ 16 kHz
         };
+        let data = vec![0u8; (samples as usize) * 2];
+        self.payloads.push((stream_index, data.as_ptr() as usize));
         Ok(Packet {
             stream_index,
             time_base: TimeBase::new(1, sr as i64),
@@ -103,8 +109,12 @@ impl Demuxer for TwoStreamStubDemuxer {
             dts: Some(pts),
             duration: Some(samples as i64),
             flags: PacketFlags::default(),
-            data: vec![0u8; (samples as usize) * 2], // S16 mono
+            data, // S16 mono
         })
+    }
+    fn set_active_streams(&mut self, indices: &[u32]) {
+        // Record the hint but still deliver every packet.
+        self.active = indices.to_vec();
     }
     fn seek_to(&mut self, _stream_index: u32, _pts: i64) -> Result<i64> {
         Err(Error::unsupported("stub: no seek"))
@@ -218,6 +228,7 @@ struct CapturedMuxer {
     header_written: bool,
     trailer_written: bool,
     packets: Vec<Packet>,
+    payloads: Vec<usize>,
 }
 
 impl CapturedMuxer {
@@ -244,6 +255,7 @@ impl Muxer for CapturedMuxerHandle {
     }
     fn write_packet(&mut self, packet: &Packet) -> Result<()> {
         let mut g = self.inner.lock().unwrap();
+        g.payloads.push(packet.data.as_ptr() as usize);
         g.packets.push(packet.clone());
         Ok(())
     }
@@ -381,8 +393,8 @@ fn multi_stream_mixed_copy_and_reencode() {
 
 #[test]
 fn multi_stream_drop_excludes_stream_from_output() {
-    // Same input, but plan_for returns Drop for stream 1 → the muxer
-    // sees a single output stream (the input stream 0, copied).
+    // Same input, but plan_for returns Drop for stream 0 → the muxer
+    // sees a single output stream (the input stream 1, renumbered).
     let codecs = build_codec_registry();
     let mut demuxer = TwoStreamStubDemuxer::new(PACKETS_PER_STREAM);
 
@@ -399,7 +411,7 @@ fn multi_stream_drop_excludes_stream_from_output() {
     };
 
     let plan_for = |stream: &StreamInfo| -> Result<StreamPlan> {
-        if stream.index == 0 {
+        if stream.index == 1 {
             Ok(StreamPlan::Copy)
         } else {
             Ok(StreamPlan::Drop)
@@ -409,9 +421,10 @@ fn multi_stream_drop_excludes_stream_from_output() {
     let stats = transcode_simple(&mut demuxer, muxer_open, &codecs, plan_for)
         .expect("transcode_simple two-stream copy + drop");
 
+    assert_eq!(demuxer.active, [1]);
     // Both input streams' packets are read…
     assert_eq!(stats.packets_in as usize, PACKETS_PER_STREAM * 2);
-    // …but only stream 0's packets are written out.
+    // …but only stream 1's packets are written out.
     assert_eq!(stats.packets_out as usize, PACKETS_PER_STREAM);
     assert_eq!(stats.frames_decoded, 0);
 
@@ -419,10 +432,18 @@ fn multi_stream_drop_excludes_stream_from_output() {
     assert_eq!(
         captured.streams.len(),
         1,
-        "drop did not exclude stream 1 from the muxer"
+        "drop did not exclude stream 0 from the muxer"
     );
     assert_eq!(captured.streams[0].index, 0);
+    assert_eq!(captured.streams[0].params.codec_id.as_str(), B_CODEC_ID);
+    let original: Vec<_> = demuxer
+        .payloads
+        .iter()
+        .filter_map(|&(stream, ptr)| (stream == 1).then_some(ptr))
+        .collect();
+    assert_eq!(captured.payloads, original);
     for pkt in &captured.packets {
+        assert_eq!(pkt.duration, Some(1600));
         assert_eq!(pkt.stream_index, 0);
     }
 }

@@ -796,6 +796,21 @@ fn transcode_routes(
         .iter()
         .map(&plan_for)
         .collect::<Result<Vec<StreamPlan>>>()?;
+    // Give the demuxer the original track numbers before pre-roll.
+    // A demuxer can skip unneeded payloads at the container level.
+    // The packet pump still handles demuxers that ignore the hint.
+    let active: Vec<_> = in_streams
+        .iter()
+        .zip(&plans)
+        .filter(|(_, plan)| !matches!(plan, StreamPlan::Drop))
+        .map(|(stream, _)| stream.index)
+        .collect();
+    if active.is_empty() {
+        return Err(Error::invalid(
+            "every input stream was dropped — nothing to mux",
+        ));
+    }
+    demuxer.set_active_streams(&active);
     let has_video = in_streams.iter().zip(&plans).any(|(s, p)| {
         s.params.media_type == MediaType::Video
             && matches!(
@@ -902,12 +917,6 @@ fn transcode_routes(
         }
     }
 
-    if out_streams.is_empty() {
-        return Err(Error::invalid(
-            "every input stream was dropped — nothing to mux",
-        ));
-    }
-
     let mut muxer = muxer_open(&out_streams)?;
     muxer.write_header()?;
 
@@ -931,7 +940,7 @@ fn transcode_routes(
                     // demuxer surfaces but has no metadata for). Skip.
                     continue;
                 };
-                process_packet(&mut routes[slot], &pkt, &mut *muxer, &mut stats)?;
+                process_packet(&mut routes[slot], pkt, &mut *muxer, &mut stats)?;
             }
             Err(Error::Eof) => {
                 // Flush every reencode route, then write the trailer.
@@ -1073,17 +1082,15 @@ enum TranscodeRoute {
 
 fn process_packet(
     route: &mut TranscodeRoute,
-    pkt: &Packet,
+    mut pkt: Packet,
     muxer: &mut dyn Muxer,
     stats: &mut TranscodeStats,
 ) -> Result<()> {
     match route {
         TranscodeRoute::Copy { out_index } => {
-            // Copy path: rewrite stream_index to the muxer's view and
-            // forward the packet verbatim.
-            let mut out_pkt = pkt.clone();
-            out_pkt.stream_index = *out_index;
-            muxer.write_packet(&out_pkt)?;
+            // The route owns this packet. Renumber it without copying its payload.
+            pkt.stream_index = *out_index;
+            muxer.write_packet(&pkt)?;
             stats.packets_out += 1;
         }
         TranscodeRoute::Reencode {
@@ -1094,7 +1101,7 @@ fn process_packet(
             encoder,
             feed,
         } => {
-            decoder.send_packet(pkt)?;
+            decoder.send_packet(&pkt)?;
             loop {
                 match decoder.receive_frame() {
                     Ok(frame) => {
